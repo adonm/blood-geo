@@ -15,7 +15,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI, zero run
 
 ## Installation
 
-Add `geo` to your Blood package (targets Blood `v0.0.19`):
+Add `geo` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
 blood pkg add --name geo github:adonm/blood-geo@v0.1.0
