@@ -1,0 +1,1097 @@
+namespace geoio
+
+// ============================================================================
+// Unit Tests & `verify.property` PBT Suite for `blood-geoio` (`namespace geoio`)
+// ============================================================================
+
+priv fn make_sample_cities_table() -> FeatureTable {
+    let table = FeatureTable.new([
+        Field { name: "id", ty: .Int64 },
+        Field { name: "name", ty: .Text },
+        Field { name: "score", ty: .Float64 },
+        Field { name: "geometry", ty: .Bytes },
+    ])
+    let pts: [(i64, str, f64, f64, f64); 4] = [
+        (1, "seattle", 9.5, -122.33, 47.61),
+        (2, "nyc", 8.2, -74.00, 40.71),
+        (3, "london", 9.1, -0.12, 51.51),
+        (4, "tokyo", 9.8, 139.69, 35.68),
+    ]
+    for p in pts {
+        table.push_row([
+            .Int64(p.0),
+            .Text(p.1.clone()),
+            .Float64(p.2),
+            FieldValue.from_geometry(.Point(geo.Point { x: p.3, y: p.4 })),
+        ])
+    }
+    table
+}
+
+priv fn test_cache_cfg() -> s3fifo.CacheConfig {
+    s3fifo.CacheConfig {
+        max_bytes: 16 * 1024 * 1024
+        chunk_size: 4096
+        small_object_limit: 4096
+        coalesce_gap_bytes: 4096
+        max_coalesced_fetch: 262144
+        metadata_ttl_ns: 60_000_000_000
+        negative_ttl_ns: 15_000_000_000
+        max_parallel_fetches: 4
+    }
+}
+
+priv fn read_be_u32_test(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24)
+        | (b[at + 1].to_u32() << 16)
+        | (b[at + 2].to_u32() << 8)
+        | b[at + 3].to_u32()
+}
+
+// ============================================================================
+// 1. GeoParquet 1.0 / 1.1 / 2.0 Metadata, Spatial Sorting & BBox Utilities
+// ============================================================================
+
+test "geoparquet 1.0 1.1 2.0 metadata serialize parse roundtrip and audit" {
+    let table = make_sample_cities_table()
+
+    assert GeoParquetVersion.parse("1.0") is .V1_0
+    assert GeoParquetVersion.parse("1.0.0") is .V1_0
+    assert GeoParquetVersion.parse("1.1.0") is .V1_1
+    assert GeoParquetVersion.parse("2.0") is .V2_0
+    assert GeoParquetVersion.parse("parquet-geo-only") is .ParquetGeoOnly
+
+    // 1. GeoParquet 2.0 metadata: EPSG:4326 omits default CRS, EPSG:3857 embeds PROJJSON CRS
+    let m2 = build_geoparquet_meta(
+        table,
+        GeoParquetMetaOptions { version: .V2_0, geom_col: "geometry", crs: "EPSG:4326" },
+    )?
+    let j2 = serialize_geoparquet_meta(m2)
+    let p2 = parse_geoparquet_meta(j2)?
+    assert p2.version == "2.0.0"
+    assert p2.primary_column == "geometry"
+    assert p2.parsed_version() is .V2_0
+    let .Some(c2) = p2.primary() else { assert false; return }
+    assert c2.encoding == "WKB"
+    assert c2.geometry_types.len() == 1 && c2.geometry_types[0] == "Point"
+    assert c2.covering.is_none()
+    assert c2.crs_json.is_none()
+    assert c2.bbox is .Some(b2)
+        && std.f64.abs(b2.min_x - (-122.33)) < 1e-6
+        && std.f64.abs(b2.max_x - 139.69) < 1e-6
+
+    let m2_merc = build_geoparquet_meta(
+        table,
+        GeoParquetMetaOptions { version: .V2_0, geom_col: "geometry", crs: "EPSG:3857" },
+    )?
+    let p2_merc = parse_geoparquet_meta(serialize_geoparquet_meta(m2_merc))?
+    let .Some(c2m) = p2_merc.primary() else { assert false; return }
+    assert c2m.crs_json is .Some(cj) && cj.contains("ProjectedCRS") && cj.contains("3857")
+
+    let rg_boxes: Vec<geo.BBox> = [
+        geo.BBox.new(-122.33, 40.71, -74.00, 47.61),
+        geo.BBox.new(-0.12, 35.68, 139.69, 51.51),
+    ]
+    let checks2 = audit_geoparquet_meta(
+        p2,
+        rg_boxes.view_of(),
+        GeoParquetAuditContext { has_native_geo_type: true, has_geo_statistics: true, geom_codec: "ZSTD", num_rows: 4000 },
+    )
+    for item in checks2 { assert item.status == "PASS" }
+
+    // 2. GeoParquet 1.1 metadata with bbox covering + spherical edges
+    let m1 = build_geoparquet_meta(
+        table,
+        GeoParquetMetaOptions {
+            version: .V1_1
+            geom_col: "geometry"
+            crs: "EPSG:4326"
+            is_geography: true
+            has_bbox_covering: true
+        },
+    )?
+    let j1 = serialize_geoparquet_meta(m1)
+    let p1 = parse_geoparquet_meta(j1)?
+    assert p1.version == "1.1.0"
+    let .Some(c1) = p1.primary() else { assert false; return }
+    assert c1.edges is .Some(ed) && ed == "spherical"
+    assert c1.covering is .Some(cov) && cov.xmin.len() == 2 && cov.xmin[0] == "bbox" && cov.xmin[1] == "xmin"
+    let checks1 = audit_geoparquet_meta(
+        p1,
+        rg_boxes.view_of(),
+        GeoParquetAuditContext { geom_codec: "ZSTD", num_rows: 4000 },
+    )
+    for item in checks1 { assert item.status != "FAIL" }
+
+    // 3. GeoParquet 1.0 metadata with 6-element 3D bbox
+    let raw_10 = "{\"version\":\"1.0.0\",\"primary_column\":\"geom\",\"columns\":{\"geom\":{\"encoding\":\"WKB\",\"geometry_types\":[\"Polygon\",\"MultiPolygon\"],\"orientation\":\"counterclockwise\",\"bbox\":[-10.0,20.0,0.0,30.0,40.0,100.0]}}}"
+    let p10 = parse_geoparquet_meta(raw_10)?
+    assert p10.parsed_version() is .V1_0
+    assert p10.primary_column == "geom"
+    let .Some(c10) = p10.primary() else { assert false; return }
+    assert c10.geometry_types.len() == 2
+    assert c10.orientation is .Some(ori) && ori == "counterclockwise"
+    assert c10.bbox is .Some(b10) && b10.min_x == -10.0 && b10.min_y == 20.0 && b10.max_x == 30.0 && b10.max_y == 40.0
+
+    // 4. Spatial sorting (Hilbert, Quadkey, STR), bbox columns, and bbox filtering
+    let sorted_h = sort_feature_table(table, "geometry", .Hilbert, 12u32, 2)?
+    assert sorted_h.row_count() == 4
+    let sorted_q = sort_feature_table(table, "geometry", .Quadkey, 12u32, 2)?
+    assert sorted_q.row_count() == 4
+    let sorted_s = sort_feature_table(table, "geometry", .Str, 12u32, 2)?
+    assert sorted_s.row_count() == 4
+
+    let with_bb = add_bbox_columns(table, "geometry")?
+    assert with_bb.find_field("bbox.xmin").is_some()
+    assert with_bb.find_field("bbox.ymax").is_some()
+    let stripped = strip_bbox_columns(with_bb)
+    assert stripped.find_field("bbox.xmin").is_none()
+    assert stripped.num_fields() == table.num_fields()
+
+    let filtered = filter_table_bbox(table, "geometry", geo.BBox.new(-130.0, 35.0, -70.0, 50.0))?
+    assert filtered.row_count() == 2
+
+    // 5. WKB geometry type label (2D + 3D Z)
+    let pt_wkb = geo.encode_wkb(.Point(geo.Point { x: 1.0, y: 2.0 }))
+    assert wkb_geom_type_label(pt_wkb.view_of()) is .Some(lbl) && lbl == "Point"
+    let ptz_wkb = geo.encode_wkb(geo.st_point_z(1.0, 2.0, 3.0))
+    assert wkb_geom_type_label(ptz_wkb.view_of()) is .Some(lblz) && lblz == "Point Z"
+}
+
+// ============================================================================
+// 2. End-to-End 6-Format Integration Suite
+// ============================================================================
+
+test "geojson geojsonseq flatgeobuf rtree shapefile shp.zip geopackage kml gpx and cog" {
+    let table = make_sample_cities_table()
+
+    // 1. GeoJSON + GeoJSONSeq roundtrip + bbox filter
+    let gj = write_geojson_bytes(table, "geometry", false)?
+    let gj_all = read_geojson_bytes(gj.view_of(), .None)?
+    assert gj_all.row_count() == 4
+    let gj_us = read_geojson_bytes(
+        gj.view_of(),
+        .Some(geo.BBox.new(-130.0, 35.0, -70.0, 50.0)),
+    )?
+    assert gj_us.row_count() == 2
+
+    let gjl = write_geojson_bytes(table, "geometry", true)?
+    let gjl_all = read_geojson_bytes(gjl.view_of(), .None)?
+    assert gjl_all.row_count() == 4
+
+    // 2. FlatGeobuf v3 + Hilbert R-Tree (in-memory + ranged ObjectCache!)
+    let fgb = write_flatgeobuf_bytes(table, "geometry", true)?
+    let fgb_mem_all = read_flatgeobuf_bytes(fgb.view_of(), .None)?
+    assert fgb_mem_all.row_count() == 4
+    let fgb_mem_hit = read_flatgeobuf_bytes(
+        fgb.view_of(),
+        .Some(geo.BBox.new(138.0, 34.0, 141.0, 37.0)),
+    )?
+    assert fgb_mem_hit.row_count() == 1
+
+    // 3. ESRI Shapefile bundle (.shp + .dbf + .shx + .prj) + zero-extraction `.shp.zip`!
+    let shp_bundle = write_shapefile_bundle(table, "geometry")?
+    let shp_sub = read_shapefile_bytes(
+        shp_bundle.shp.view_of(),
+        .Some(shp_bundle.dbf.view_of()),
+        .Some(geo.BBox.new(-130.0, 45.0, -120.0, 49.0)),
+    )?
+    assert shp_sub.row_count() == 1
+    let shp_zip = s3fifo.build_zip_archive(
+        [
+            s3fifo.ArchiveInput { path: "cities.shp", data: shp_bundle.shp.clone() },
+            s3fifo.ArchiveInput { path: "cities.dbf", data: shp_bundle.dbf.clone() },
+            s3fifo.ArchiveInput { path: "cities.shx", data: shp_bundle.shx.clone() },
+            s3fifo.ArchiveInput { path: "cities.prj", data: shp_bundle.prj.clone() },
+        ],
+        s3fifo.ZIP_METHOD_STORE,
+    )
+
+    // 4. OGC GeoPackage (`.gpkg`) via pure-Blood `bsqlite` inside `MemFs`!
+    let gpkg = write_geopackage_bytes(table, "cities", "geometry", 4326)?
+    assert gpkg.len() >= 4096
+    let layers = list_gpkg_layers_bytes(gpkg.view_of())?
+    assert layers.len() == 1 && layers[0].table_name == "cities"
+    let gpkg_all = read_geopackage_bytes(gpkg.view_of(), .Some("cities"), .None)?
+    assert gpkg_all.row_count() == 4
+    let gpkg_seattle = read_geopackage_bytes(
+        gpkg.view_of(),
+        .None,
+        .Some(geo.BBox.new(-123.0, 47.0, -121.0, 48.0)),
+    )?
+    assert gpkg_seattle.row_count() == 1
+
+    // 5. KML 2.2 & GPX 1.1 roundtrip
+    let kml = write_kml_bytes(table, "geometry")?
+    let kml_all = read_kml_bytes(kml.view_of(), .None)?
+    assert kml_all.row_count() == 4
+
+    let gpx = write_gpx_bytes(table, "geometry")?
+    let gpx_all = read_gpx_bytes(gpx.view_of(), .None)?
+    assert gpx_all.row_count() == 4
+
+    // 6. Cloud-Optimized GeoTIFF (COG) ZSTD tiled write + direct & ranged bbox tile pruning!
+    let pix: Vec<f64> = Vec.with_capacity(64)
+    for y in 0..8 {
+        for x in 0..8 { pix.push((y * 10 + x).to_f64()) }
+    }
+    let cog = write_geotiff_cog_bytes(8, 8, 4, -122.0, 48.0, 0.1, 0.1, 4326, pix.view_of(), true)?
+    let bmeta = inspect_geotiff_bytes(cog.view_of())?
+    assert bmeta.width == 8 && bmeta.height == 8 && bmeta.is_tiled && bmeta.epsg == 4326
+
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let _ = mem.put("mem://cities.fgb", fgb.view_of())
+    let _ = mem.put("mem://cities.shp.zip", shp_zip.view_of())
+    let _ = mem.put("mem://dem.tif", cog.view_of())
+
+    let cache = s3fifo.ObjectCache.new(test_cache_cfg())
+    defer s3fifo.ObjectCache.release(move cache)
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let fgb_all = read_flatgeobuf_ranged(cache, "mem://cities.fgb", .None)?
+        assert fgb_all.row_count() == 4
+
+        let fgb_hit = read_flatgeobuf_ranged(
+            cache,
+            "mem://cities.fgb",
+            .Some(geo.BBox.new(138.0, 34.0, 141.0, 37.0)),
+        )?
+        assert fgb_hit.row_count() == 1
+
+        let zip_shp = read_shapefile_uri(cache, "mem://cities.shp.zip", .None)?
+        assert zip_shp.row_count() == 4
+
+        let tmeta = inspect_geotiff_ranged(cache, "mem://dem.tif")?
+        assert tmeta.width == 8 && tmeta.height == 8 && tmeta.is_tiled && tmeta.epsg == 4326
+        let cog_sub = read_geotiff_ranged(
+            cache,
+            "mem://dem.tif",
+            .Some(geo.BBox.new(-122.0, 47.6, -121.6, 48.0)),
+        )?
+        // Only the top-left 4x4 tile (16 pixels) falls inside [-122.0..-121.6, 47.6..48.0]!
+        assert cog_sub.row_count() == 16
+
+        // Pure-Blood TIFF LZW decompression (`[CLEAR=256, 'A'=65, 'B'=66, 258="AB", 'A'=65, EOI=257]` -> "ABABA")
+        let lzw_stream: Vec<u8> = [0x80u8, 0x10u8, 0x48u8, 0x50u8, 0x22u8, 0x0Cu8, 0x04u8]
+        let lzw_out = decompress_tiff_lzw(lzw_stream.view_of(), 8)?
+        assert lzw_out.len() == 5 && std.text.from_utf8_lossy(lzw_out.view_of()) == "ABABA"
+    }
+}
+
+// ============================================================================
+// 3. GeoTIFF Multi-Band, Native Dtypes, COG Pyramids, Resampling & Warping
+// ============================================================================
+
+test "geotiff multi-band RGB Byte, 4-band RGBA UInt16, and Int16 native dtypes" {
+    let w: u64 = 16
+    let h: u64 = 12
+    let rgb: Vec<f64> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push((x * 15).to_f64())
+            rgb.push((y * 20).to_f64())
+            rgb.push(((x + y) * 7).to_f64())
+        }
+    }
+    let rgb_cog = write_geotiff_cog_with_options(
+        w,
+        h,
+        rgb.view_of(),
+        GeoTiffWriteOptions {
+            tile_size: 8
+            origin_x: -122.5
+            origin_y: 47.8
+            pixel_w: 0.01
+            pixel_h_abs: 0.01
+            epsg: 4326
+            compression: 50000u16
+            bands: 3
+            bits_per_sample: 8
+            sample_format: 1u16
+        },
+    )?
+
+    let rgba: Vec<f64> = Vec.with_capacity(8 * 8 * 4)
+    for y in 0..8 {
+        for x in 0..8 {
+            rgba.push((x * 5000).to_f64())
+            rgba.push((y * 6000).to_f64())
+            rgba.push(((x + y) * 3000 + 123).to_f64())
+            rgba.push(65535.0)
+        }
+    }
+    let rgba_cog = write_geotiff_cog_with_options(
+        8,
+        8,
+        rgba.view_of(),
+        GeoTiffWriteOptions {
+            tile_size: 4
+            origin_x: 10.0
+            origin_y: 50.0
+            pixel_w: 0.25
+            pixel_h_abs: 0.25
+            epsg: 4326
+            compression: 8u16
+            bands: 4
+            bits_per_sample: 16
+            sample_format: 1u16
+        },
+    )?
+
+    let dem: Vec<f64> = [
+        -500.0, -10.0, 0.0, 1234.0,
+        -32768.0, 32767.0, 42.0, -9999.0,
+        100.0, 200.0, 300.0, 400.0,
+        500.0, 600.0, 700.0, 800.0,
+    ]
+    let dem_cog = write_geotiff_cog_with_options(
+        4,
+        4,
+        dem.view_of(),
+        GeoTiffWriteOptions {
+            tile_size: 4
+            origin_x: 0.0
+            origin_y: 4.0
+            pixel_w: 1.0
+            pixel_h_abs: 1.0
+            epsg: 4326
+            compression: 1u16
+            nodata: .Some(-9999.0)
+            bands: 1
+            bits_per_sample: 16
+            sample_format: 2u16
+        },
+    )?
+
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let _ = mem.put("mem://rgb.tif", rgb_cog.view_of())
+    let _ = mem.put("mem://rgba16.tif", rgba_cog.view_of())
+    let _ = mem.put("mem://dem_i16.tif", dem_cog.view_of())
+
+    let cache = s3fifo.ObjectCache.new(test_cache_cfg())
+    defer s3fifo.ObjectCache.release(move cache)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let m_rgb = inspect_geotiff_ranged(cache, "mem://rgb.tif")?
+        assert m_rgb.width == 16 && m_rgb.height == 12
+        assert m_rgb.bands == 3 && m_rgb.bits_per_sample == 8 && m_rgb.sample_format == 1u16
+        let (_, sub_rgb) = read_geotiff_window_multiband_f64(cache, "mem://rgb.tif", 0, 2, 3, 6, 5)?
+        assert sub_rgb.len() == 6 * 5 * 3
+        for ly in 0..5 {
+            for lx in 0..6 {
+                let gx = 2 + lx
+                let gy = 3 + ly
+                let base = (ly * 6 + lx) * 3
+                assert sub_rgb[base] == (gx * 15).to_f64()
+                assert sub_rgb[base + 1] == (gy * 20).to_f64()
+                assert sub_rgb[base + 2] == ((gx + gy) * 7).to_f64()
+            }
+        }
+
+        let m_rgba = inspect_geotiff_ranged(cache, "mem://rgba16.tif")?
+        assert m_rgba.width == 8 && m_rgba.height == 8
+        assert m_rgba.bands == 4 && m_rgba.bits_per_sample == 16 && m_rgba.sample_format == 1u16
+        let (_, got_rgba) = read_geotiff_window_multiband_f64(cache, "mem://rgba16.tif", 0, 0, 0, 8, 8)?
+        assert got_rgba.len() == 8 * 8 * 4
+        for idx in 0..rgba.len() {
+            assert got_rgba[idx] == rgba[idx]
+        }
+
+        let m_dem = inspect_geotiff_ranged(cache, "mem://dem_i16.tif")?
+        assert m_dem.bands == 1 && m_dem.bits_per_sample == 16 && m_dem.sample_format == 2u16
+        assert m_dem.nodata is .Some(nd) && nd == -9999.0
+        let (_, got_dem) = read_geotiff_window_f64(cache, "mem://dem_i16.tif", 0, 1, 0, 0, 4, 4)?
+        for idx in 0..dem.len() {
+            assert got_dem[idx] == dem[idx]
+        }
+    }
+}
+
+test "geotiff automatic COG pyramid overviews and resampling kernels" {
+    let w: u64 = 64
+    let h: u64 = 64
+    let pix: Vec<f64> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            pix.push((x * 3).to_f64())
+            pix.push((y * 3).to_f64())
+            pix.push(128.0)
+        }
+    }
+    let cog = write_geotiff_cog_with_options(
+        w,
+        h,
+        pix.view_of(),
+        GeoTiffWriteOptions {
+            tile_size: 32
+            origin_x: -120.0
+            origin_y: 48.0
+            pixel_w: 0.05
+            pixel_h_abs: 0.05
+            epsg: 4326
+            compression: 50000u16
+            bands: 3
+            bits_per_sample: 8
+            sample_format: 1u16
+            build_overviews: true
+        },
+    )?
+
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let _ = mem.put("mem://pyramid.tif", cog.view_of())
+
+    let cache = s3fifo.ObjectCache.new(test_cache_cfg())
+    defer s3fifo.ObjectCache.release(move cache)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let m0 = inspect_geotiff_overview_ranged(cache, "mem://pyramid.tif", 0)?
+        assert m0.width == 64 && m0.height == 64 && m0.overview_count >= 2
+
+        let m1 = inspect_geotiff_overview_ranged(cache, "mem://pyramid.tif", 1)?
+        assert m1.width == 32 && m1.height == 32 && std.f64.abs(m1.pixel_w - 0.1) < 1e-9
+
+        let m2 = inspect_geotiff_overview_ranged(cache, "mem://pyramid.tif", 2)?
+        assert m2.width == 16 && m2.height == 16 && std.f64.abs(m2.pixel_w - 0.2) < 1e-9
+
+        // True COG layout: smallest overview tiles BEFORE full-res tiles!
+        assert m2.chunk_offsets[0] < m1.chunk_offsets[0]
+        assert m1.chunk_offsets[0] < m0.chunk_offsets[0]
+
+        let (_, ovr1_pix) = read_geotiff_window_multiband_f64(cache, "mem://pyramid.tif", 1, 0, 0, 32, 32)?
+        assert ovr1_pix.len() == 32 * 32 * 3
+        assert ovr1_pix[2] == 128.0
+        assert std.f64.abs(ovr1_pix[10 * 3] - 62.0) <= 1.0
+    }
+
+    let small: Vec<f64> = [
+        10.0, 20.0, 30.0, 40.0,
+        20.0, -9999.0, 40.0, 50.0,
+        30.0, 40.0, 50.0, 60.0,
+        40.0, 50.0, 60.0, 70.0,
+    ]
+    let avg2 = resample_multiband_grid(small.view_of(), 4, 4, 1, 2, 2, .Average, .Some(-9999.0))
+    assert avg2.len() == 4
+    assert std.f64.abs(avg2[0] - (50.0 / 3.0)) < 1e-6
+    assert std.f64.abs(avg2[3] - 60.0) < 1e-6
+
+    let lin_up = resample_multiband_grid(small.view_of(), 4, 4, 1, 8, 8, .Bilinear, .Some(-9999.0))
+    assert lin_up.len() == 64
+    for v in lin_up { assert v >= 9.0 && v <= 71.0 }
+
+    let cub_up = resample_multiband_grid(small.view_of(), 4, 4, 1, 8, 8, .Cubic, .Some(-9999.0))
+    assert cub_up.len() == 64
+    for v in cub_up { assert v >= 0.0 && v <= 80.0 }
+
+    let near_dn = resample_multiband_grid(small.view_of(), 4, 4, 1, 2, 2, .Nearest, .Some(-9999.0))
+    assert near_dn.len() == 4
+}
+
+test "warp_geotiff_ranged EPSG:4326 to EPSG:3857 with Bilinear resampling" {
+    let w: u64 = 32
+    let h: u64 = 32
+    let orig_x: f64 = -123.0
+    let orig_y: f64 = 49.0
+    let pw: f64 = 2.0 / 32.0
+    let ph: f64 = 2.0 / 32.0
+    let src_pix: Vec<f64> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let lat = orig_y - (y.to_f64() + 0.5) * ph
+        for x in 0..w {
+            let lon = orig_x + (x.to_f64() + 0.5) * pw
+            src_pix.push((lon + 123.0) * 100.0 + (lat - 47.0) * 50.0)
+        }
+    }
+    let src_cog = write_geotiff_cog_with_options(
+        w,
+        h,
+        src_pix.view_of(),
+        GeoTiffWriteOptions {
+            tile_size: 16
+            origin_x: orig_x
+            origin_y: orig_y
+            pixel_w: pw
+            pixel_h_abs: ph
+            epsg: 4326
+            compression: 50000u16
+            nodata: .Some(-9999.0)
+        },
+    )?
+
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let _ = mem.put("mem://seattle_4326.tif", src_cog.view_of())
+
+    let cache = s3fifo.ObjectCache.new(test_cache_cfg())
+    defer s3fifo.ObjectCache.release(move cache)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let warped = warp_geotiff_ranged(
+            cache,
+            "mem://seattle_4326.tif",
+            RasterWarpOptions {
+                src_crs: "EPSG:4326"
+                dst_crs: "EPSG:3857"
+                target_size: .Some((40, 40))
+                resample: .Bilinear
+                compression: 50000u16
+                tile_size: 32
+                build_overviews: true
+            },
+        )?
+        let _ = cache.put("mem://seattle_3857.tif", warped.view_of())?
+
+        let wm = inspect_geotiff_ranged(cache, "mem://seattle_3857.tif")?
+        assert wm.epsg == 3857
+        assert wm.width == 40 && wm.height == 40
+        assert wm.overview_count >= 1
+        let p_sw = geo.st_transform(.Point(geo.Point { x: -123.0, y: 47.0 }), "EPSG:4326", "EPSG:3857")?
+        let p_ne = geo.st_transform(.Point(geo.Point { x: -121.0, y: 49.0 }), "EPSG:4326", "EPSG:3857")?
+        if p_sw is .Point(sw) && p_ne is .Point(ne) {
+            assert std.f64.abs(wm.bbox.min_x - sw.x) < 1.0
+            assert std.f64.abs(wm.bbox.min_y - sw.y) < 1.0
+            assert std.f64.abs(wm.bbox.max_x - ne.x) < 1.0
+            assert std.f64.abs(wm.bbox.max_y - ne.y) < 1.0
+        } else {
+            assert false
+        }
+
+        let (_, wpix) = read_geotiff_window_multiband_f64(cache, "mem://seattle_3857.tif", 0, 0, 0, 40, 40)?
+        assert wpix.len() == 40 * 40
+        for ty in 5..35 {
+            for tx in 5..35 {
+                let wx = wm.origin_x + (tx.to_f64() + 0.5) * wm.pixel_w
+                let wy = wm.origin_y + (ty.to_f64() + 0.5) * wm.pixel_h
+                let inv = geo.st_transform(.Point(geo.Point { x: wx, y: wy }), "EPSG:3857", "EPSG:4326")?
+                if inv is .Point(ll) {
+                    let expected = (ll.x + 123.0) * 100.0 + (ll.y - 47.0) * 50.0
+                    let got = wpix[ty * 40 + tx]
+                    assert std.f64.abs(got - expected) < 0.25
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. GeoPackage Streaming Batches & Direct On-Disk Multi-Layer I/O
+// ============================================================================
+
+test "geopackage streaming 2048-row batches and direct on-disk read_gpkg_file write_gpkg_file" {
+    let n: u64 = 2500
+    let big_table = FeatureTable.new([
+        Field { name: "id", ty: .Int64 },
+        Field { name: "label", ty: .Text },
+        Field { name: "val", ty: .Float64 },
+        Field { name: "geometry", ty: .Bytes },
+    ])
+    for i in 0..n {
+        let lon = -125.0 + (i % 50).to_f64() * 0.1
+        let lat = 45.0 + (i / 50).to_f64() * 0.1
+        big_table.push_row([
+            .Int64(i.to_i64()),
+            .Text("pt_$i"),
+            .Float64(i.to_f64() * 0.25),
+            FieldValue.from_geometry(.Point(geo.Point { x: lon, y: lat })),
+        ])
+    }
+
+    // 1. Streaming `read_gpkg_batches_bytes` splits 2,500 rows into 2048 + 452 batches and sets OGC 1.3.1 header
+    let gpkg_bytes = write_geopackage_bytes(big_table, "points", "geometry", 4326)?
+    assert gpkg_bytes.len() >= 4096
+    assert read_be_u32_test(gpkg_bytes.view_of(), 60) == 10301u32
+    assert read_be_u32_test(gpkg_bytes.view_of(), 68) == 0x47504B47u32
+
+    let (_, bbatches) = read_gpkg_batches_bytes(gpkg_bytes.view_of(), .Some("points"), .None, DEFAULT_BATCH_ROWS)?
+    assert bbatches.len() == 2
+    assert bbatches[0].row_count() == 2048
+    assert bbatches[1].row_count() == 452
+
+    let sub_box = geo.BBox.new(-125.05, 45.05, -124.55, 45.55)
+    let filt_mem = read_gpkg_bytes(gpkg_bytes.view_of(), .Some("points"), .Some(sub_box))?
+    assert filt_mem.row_count() == 25
+
+    // 2. Direct on-disk `write_gpkg_file`, `list_gpkg_layers_file`, `read_gpkg_batches_file`, and `read_gpkg_file`
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "blood_geoio_gpkg_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gpkg_path = std.path.join(tmp.path(), "layers.gpkg")
+
+        write_gpkg_file(gpkg_path, big_table, "points", "EPSG:4326")?
+
+        // Write a second layer in EPSG:3857 onto the same GeoPackage file
+        let small = make_sample_cities_table()
+        write_gpkg_file(gpkg_path, small, "cities_merc", "EPSG:3857")?
+
+        let disk_raw = std.sys.Fs.read(gpkg_path)?
+        assert disk_raw.len() >= 100
+        assert read_be_u32_test(disk_raw.view_of(), 60) == 10301u32
+        assert read_be_u32_test(disk_raw.view_of(), 68) == 0x47504B47u32
+
+        let layers = list_gpkg_layers_file(gpkg_path)?
+        assert layers.len() == 2
+        assert layers[0].table_name == "cities_merc" && layers[0].srs_id == 3857
+        assert layers[1].table_name == "points" && layers[1].srs_id == 4326
+        assert layers[1].min_x is .Some(mx) && std.f64.abs(mx - (-125.0)) < 1e-6
+
+        let (_, fbatches) = read_gpkg_batches_file(gpkg_path, .Some("points"), .None, DEFAULT_BATCH_ROWS)?
+        assert fbatches.len() == 2
+        assert fbatches[0].row_count() == 2048
+        assert fbatches[1].row_count() == 452
+
+        let fsub = read_gpkg_file(gpkg_path, .Some("points"), .Some(sub_box))?
+        assert fsub.row_count() == 25
+
+        let csub = read_gpkg_file(gpkg_path, .Some("cities_merc"), .None)?
+        assert csub.row_count() == 4
+    }
+}
+
+// ============================================================================
+// 5. Property-Based Testing (PBT) Suite via `verify.property`
+// ============================================================================
+
+priv fn draw_small_coord(mut t: std.Tape) -> f64 {
+    t.int_span(-800i64, 800i64).to_f64() / 10.0
+}
+
+priv fn draw_point(mut t: std.Tape) -> geo.Point {
+    geo.Point { x: draw_small_coord(mut t), y: draw_small_coord(mut t) }
+}
+
+priv fn draw_rect_polygon(mut t: std.Tape) -> geo.PolygonData {
+    let x0 = draw_small_coord(mut t)
+    let y0 = draw_small_coord(mut t)
+    let dx = t.uint_span(2u64, 80u64).to_f64() / 10.0
+    let dy = t.uint_span(2u64, 80u64).to_f64() / 10.0
+    let x1 = x0 + dx
+    let y1 = y0 + dy
+    let exterior: Vec<geo.Point> = [
+        geo.Point { x: x0, y: y0 },
+        geo.Point { x: x1, y: y0 },
+        geo.Point { x: x1, y: y1 },
+        geo.Point { x: x0, y: y1 },
+        geo.Point { x: x0, y: y0 },
+    ]
+    let holes: Vec<Vec<geo.Point>> = []
+    if dx >= 4.0 && dy >= 4.0 && t.bool() {
+        let hx0 = x0 + 1.0
+        let hy0 = y0 + 1.0
+        let hx1 = x1 - 1.0
+        let hy1 = y1 - 1.0
+        holes.push([
+            geo.Point { x: hx0, y: hy0 },
+            geo.Point { x: hx0, y: hy1 },
+            geo.Point { x: hx1, y: hy1 },
+            geo.Point { x: hx1, y: hy0 },
+            geo.Point { x: hx0, y: hy0 },
+        ])
+    }
+    geo.PolygonData { exterior: move exterior, holes: move holes }
+}
+
+priv fn draw_geom_by_kind(mut t: std.Tape, kind: u64) -> geo.Geometry {
+    match kind {
+        0u64 => .Point(draw_point(mut t))
+        1u64 => {
+            let n = t.uint_span(2u64, 5u64)
+            let pts: Vec<geo.Point> = Vec.with_capacity(n)
+            for _i in 0u64..n { pts.push(draw_point(mut t)) }
+            .LineString(move pts)
+        }
+        2u64 => .Polygon(draw_rect_polygon(mut t))
+        3u64 => {
+            let n = t.uint_span(1u64, 5u64)
+            let pts: Vec<geo.Point> = Vec.with_capacity(n)
+            for _i in 0u64..n { pts.push(draw_point(mut t)) }
+            .MultiPoint(move pts)
+        }
+        _ => {
+            let nl = t.uint_span(1u64, 3u64)
+            let lines: Vec<Vec<geo.Point>> = Vec.with_capacity(nl)
+            for _l in 0u64..nl {
+                let n = t.uint_span(2u64, 4u64)
+                let pts: Vec<geo.Point> = Vec.with_capacity(n)
+                for _i in 0u64..n { pts.push(draw_point(mut t)) }
+                lines.push(move pts)
+            }
+            .MultiLineString(move lines)
+        }
+    }
+}
+
+priv fn draw_query_bbox(mut t: std.Tape) -> geo.BBox {
+    let x0 = draw_small_coord(mut t)
+    let y0 = draw_small_coord(mut t)
+    let dx = t.uint_span(1u64, 600u64).to_f64() / 10.0
+    let dy = t.uint_span(1u64, 600u64).to_f64() / 10.0
+    geo.BBox.new(x0, y0, x0 + dx, y0 + dy)
+}
+
+priv fn draw_label(mut t: std.Tape) -> str {
+    let labels: [str; 6] = ["alpha", "beta_2", "city-west", "node 7", "north", "south"]
+    labels[t.pick(6u64)].clone()
+}
+
+priv fn draw_feature_table(mut t: std.Tape, max_rows: u64, uniform_kind: Option<u64>) -> FeatureTable {
+    let n = t.uint_span(1u64, max_rows)
+    let table = FeatureTable.new([
+        Field { name: "id", ty: .Int64 },
+        Field { name: "name", ty: .Text },
+        Field { name: "active", ty: .Bool },
+        Field { name: "weight", ty: .Float64 },
+        Field { name: "geometry", ty: .Bytes },
+    ])
+    for i in 0u64..n {
+        let kind = match uniform_kind {
+            .Some(k) => k
+            .None => t.pick(5u64)
+        }
+        let g = draw_geom_by_kind(mut t, kind)
+        let w = t.int_span(-10_000i64, 10_000i64).to_f64() / 100.0
+        table.push_row([
+            .Int64(i.to_i64() + 1),
+            .Text(draw_label(mut t)),
+            .Bool(t.bool()),
+            .Float64(w),
+            FieldValue.from_geometry(g),
+        ])
+    }
+    table
+}
+
+priv fn bbox_approx_eq(a: Option<geo.BBox>, b: Option<geo.BBox>, eps: f64) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ba) => if b is .Some(bb) {
+            std.f64.abs(ba.min_x - bb.min_x) <= eps
+                && std.f64.abs(ba.min_y - bb.min_y) <= eps
+                && std.f64.abs(ba.max_x - bb.max_x) <= eps
+                && std.f64.abs(ba.max_y - bb.max_y) <= eps
+        } else {
+            false
+        }
+    }
+}
+
+priv fn count_matching_bbox(table: FeatureTable, qbox: geo.BBox) -> u64 {
+    let .Some(gidx) = detect_geom_col(table, "geometry") else { return 0 }
+    let hits: u64 = 0
+    for r in 0..table.row_count() {
+        if table.geometry_at(r, gidx) is .Some(g) {
+            if g.bbox() is .Some(gb) && gb.intersects(qbox) {
+                hits += 1
+            }
+        }
+    }
+    hits
+}
+
+test "pbt geojson and geojsonseq roundtrip and bbox filter equivalence" {
+    verify.property(name: "geoio_geojson_roundtrip", seed: 0x6765_6F01u64, trials: 100u64) { mut t =>
+        let table = draw_feature_table(mut t, 14u64, .None)
+        let qbox = draw_query_bbox(mut t)
+        let expected_hits = count_matching_bbox(table, qbox)
+
+        // 1. GeoJSON FeatureCollection roundtrip
+        let .Ok(gj) = try write_geojson_bytes(table, "geometry", false) else { return false }
+        let .Ok(rt) = try read_geojson_bytes(gj.view_of(), .None) else { return false }
+        if rt.row_count() != table.row_count() { return false }
+        let .Some(gidx) = detect_geom_col(rt, "geometry") else { return false }
+        for r in 0..table.row_count() {
+            let g0 = table.geometry_at(r, 4)
+            let g1 = rt.geometry_at(r, gidx)
+            let .Some(a) = g0 else { return false }
+            let .Some(b) = g1 else { return false }
+            if !bbox_approx_eq(a.bbox(), b.bbox(), 1e-6) { return false }
+        }
+
+        // BBox filter equivalence
+        let .Ok(filt) = try read_geojson_bytes(gj.view_of(), .Some(qbox)) else { return false }
+        if filt.row_count() != expected_hits { return false }
+
+        // 2. GeoJSONSeq / NDJSONSeq roundtrip
+        let .Ok(gjl) = try write_geojson_bytes(table, "geometry", true) else { return false }
+        let .Ok(rt_seq) = try read_geojson_bytes(gjl.view_of(), .None) else { return false }
+        rt_seq.row_count() == table.row_count()
+    }
+}
+
+test "pbt flatgeobuf write-read roundtrip and hilbert rtree bbox query equivalence" {
+    verify.property(name: "geoio_flatgeobuf_rtree_roundtrip", seed: 0x6765_6F02u64, trials: 80u64) { mut t =>
+        let table = draw_feature_table(mut t, 28u64, .None)
+        let qbox = draw_query_bbox(mut t)
+        let expected_hits = count_matching_bbox(table, qbox)
+
+        let .Ok(fgb) = try write_flatgeobuf_bytes(table, "geometry", true) else { return false }
+
+        // Full sequential scan roundtrip
+        let .Ok(all) = try read_flatgeobuf_bytes(fgb.view_of(), .None) else { return false }
+        if all.row_count() != table.row_count() { return false }
+
+        // Hilbert R-Tree indexed bbox query MUST match brute-force count exactly!
+        let .Ok(hit) = try read_flatgeobuf_bytes(fgb.view_of(), .Some(qbox)) else { return false }
+        if hit.row_count() != expected_hits { return false }
+
+        // Every returned feature's geometry bbox MUST intersect qbox
+        let .Some(gidx) = detect_geom_col(hit, "geometry") else { return false }
+        for r in 0..hit.row_count() {
+            let .Some(g) = hit.geometry_at(r, gidx) else { return false }
+            let .Some(gb) = g.bbox() else { return false }
+            if !gb.intersects(qbox) { return false }
+        }
+        true
+    }
+}
+
+test "pbt shapefile shp and dbf write-read roundtrip across shape families" {
+    verify.property(name: "geoio_shapefile_roundtrip", seed: 0x6765_6F03u64, trials: 80u64) { mut t =>
+        // Shapefiles hold one shape family per file: Point(0), LineString(1), Polygon(2), MultiPoint(3)
+        let family = t.pick(4u64)
+        let table = draw_feature_table(mut t, 16u64, .Some(family))
+        let qbox = draw_query_bbox(mut t)
+        let expected_hits = count_matching_bbox(table, qbox)
+
+        let .Ok(bundle) = try write_shapefile_bundle(table, "geometry") else { return false }
+        if bundle.shp.len() < 100 || bundle.shx.len() < 100 || bundle.dbf.len() < 32 || bundle.prj.is_empty() {
+            return false
+        }
+
+        let .Ok(rt) = try read_shapefile_bytes(bundle.shp.view_of(), .Some(bundle.dbf.view_of()), .None) else {
+            return false
+        }
+        if rt.row_count() != table.row_count() { return false }
+        let .Some(gidx) = detect_geom_col(rt, "geometry") else { return false }
+        let .Some(id_idx) = rt.find_field("id") else { return false }
+        let .Some(nm_idx) = rt.find_field("name") else { return false }
+        let .Some(act_idx) = rt.find_field("active") else { return false }
+
+        for r in 0..table.row_count() {
+            if !table.get(r, 0).approx_eq(rt.get(r, id_idx), 1e-6) { return false }
+            if !table.get(r, 1).approx_eq(rt.get(r, nm_idx), 1e-6) { return false }
+            if !table.get(r, 2).approx_eq(rt.get(r, act_idx), 1e-6) { return false }
+            let .Some(ga) = table.geometry_at(r, 4) else { return false }
+            let .Some(gb) = rt.geometry_at(r, gidx) else { return false }
+            if !bbox_approx_eq(ga.bbox(), gb.bbox(), 1e-9) { return false }
+        }
+
+        let .Ok(filt) = try read_shapefile_bytes(bundle.shp.view_of(), .Some(bundle.dbf.view_of()), .Some(qbox)) else {
+            return false
+        }
+        filt.row_count() == expected_hits
+    }
+}
+
+test "pbt geopackage write-read roundtrip and gpb envelope bbox pushdown" {
+    verify.property(name: "geoio_geopackage_roundtrip", seed: 0x6765_6F04u64, trials: 30u64) { mut t =>
+        let table = draw_feature_table(mut t, 12u64, .None)
+        let qbox = draw_query_bbox(mut t)
+        let expected_hits = count_matching_bbox(table, qbox)
+        let srs_id: i32 = if t.bool() { 4326i32 } else { 3857i32 }
+
+        let .Ok(gpkg) = try write_geopackage_bytes(table, "layer_pbt", "geometry", srs_id) else { return false }
+        let .Ok(layers) = try list_gpkg_layers_bytes(gpkg.view_of()) else { return false }
+        if layers.len() != 1 || layers[0].table_name != "layer_pbt" || layers[0].srs_id != srs_id.to_i64() {
+            return false
+        }
+
+        let .Ok(rt) = try read_geopackage_bytes(gpkg.view_of(), .Some("layer_pbt"), .None) else { return false }
+        if rt.row_count() != table.row_count() { return false }
+        let .Some(gidx) = detect_geom_col(rt, "geometry") else { return false }
+        for r in 0..table.row_count() {
+            // Bit-exact WKB preservation inside GPB!
+            if !table.get(r, 4).approx_eq(rt.get(r, gidx), 0.0) { return false }
+        }
+
+        let .Ok(filt) = try read_geopackage_bytes(gpkg.view_of(), .Some("layer_pbt"), .Some(qbox)) else {
+            return false
+        }
+        filt.row_count() == expected_hits
+    }
+}
+
+test "pbt kml and gpx write-read roundtrip with xml escaping" {
+    verify.property(name: "geoio_kml_gpx_roundtrip", seed: 0x6765_6F05u64, trials: 80u64) { mut t =>
+        let n = t.uint_span(1u64, 10u64)
+        let special_names: [str; 4] = ["A & B", "Peak <1>", "Route \"North\"", "Trail > 5"]
+        let kml_tbl = FeatureTable.new([
+            Field { name: "name", ty: .Text },
+            Field { name: "description", ty: .Text },
+            Field { name: "geometry", ty: .Bytes },
+        ])
+        let gpx_tbl = FeatureTable.new([
+            Field { name: "name", ty: .Text },
+            Field { name: "geometry", ty: .Bytes },
+        ])
+        for _i in 0u64..n {
+            let nm = special_names[t.pick(4u64)].clone()
+            let desc = special_names[t.pick(4u64)].clone()
+            let kind = t.pick(3u64) // Point, LineString, Polygon
+            let g = draw_geom_by_kind(mut t, kind)
+            kml_tbl.push_row([.Text(nm.clone()), .Text(move desc), FieldValue.from_geometry(g)])
+
+            // GPX supports Points (<wpt>) and LineStrings (<trk>)
+            let gpx_g = if kind == 2u64 { draw_geom_by_kind(mut t, t.pick(2u64)) } else { move g }
+            gpx_tbl.push_row([.Text(move nm), FieldValue.from_geometry(gpx_g)])
+        }
+
+        let qbox = draw_query_bbox(mut t)
+
+        // KML roundtrip + XML escaping + bbox filter
+        let .Ok(kml_bytes) = try write_kml_bytes(kml_tbl, "geometry") else { return false }
+        let .Ok(kml_rt) = try read_kml_bytes(kml_bytes.view_of(), .None) else { return false }
+        if kml_rt.row_count() != kml_tbl.row_count() { return false }
+        for r in 0..kml_tbl.row_count() {
+            if !kml_tbl.get(r, 0).approx_eq(kml_rt.get(r, 0), 0.0) { return false }
+            if !kml_tbl.get(r, 1).approx_eq(kml_rt.get(r, 1), 0.0) { return false }
+            let .Some(ga) = kml_tbl.geometry_at(r, 2) else { return false }
+            let .Some(gb) = kml_rt.geometry_at(r, 2) else { return false }
+            if !bbox_approx_eq(ga.bbox(), gb.bbox(), 1e-6) { return false }
+        }
+        let .Ok(kml_filt) = try read_kml_bytes(kml_bytes.view_of(), .Some(qbox)) else { return false }
+        if kml_filt.row_count() != count_matching_bbox(kml_tbl, qbox) { return false }
+
+        // GPX roundtrip + bbox filter
+        let .Ok(gpx_bytes) = try write_gpx_bytes(gpx_tbl, "geometry") else { return false }
+        let .Ok(gpx_rt) = try read_gpx_bytes(gpx_bytes.view_of(), .None) else { return false }
+        if gpx_rt.row_count() != gpx_tbl.row_count() { return false }
+        for r in 0..gpx_tbl.row_count() {
+            if !gpx_tbl.get(r, 0).approx_eq(gpx_rt.get(r, 1), 0.0) { return false }
+            let .Some(ga) = gpx_tbl.geometry_at(r, 1) else { return false }
+            let .Some(gb) = gpx_rt.geometry_at(r, 3) else { return false }
+            if !bbox_approx_eq(ga.bbox(), gb.bbox(), 1e-6) { return false }
+        }
+        let .Ok(gpx_filt) = try read_gpx_bytes(gpx_bytes.view_of(), .Some(qbox)) else { return false }
+        gpx_filt.row_count() == count_matching_bbox(gpx_tbl, qbox)
+    }
+}
+
+test "pbt geoparquet metadata roundtrip and spatial sort bijection" {
+    verify.property(name: "geoio_geoparquet_meta_and_sort", seed: 0x6765_6F06u64, trials: 100u64) { mut t =>
+        let table = draw_feature_table(mut t, 20u64, .None)
+        let ver: GeoParquetVersion = match t.pick(3u64) {
+            0u64 => .V1_0
+            1u64 => .V1_1
+            _ => .V2_0
+        }
+        let is_geog = t.bool()
+        let has_cov = t.bool()
+        let .Ok(meta) = try build_geoparquet_meta(
+            table,
+            GeoParquetMetaOptions {
+                version: ver
+                geom_col: "geometry"
+                crs: "EPSG:4326"
+                is_geography: is_geog
+                has_bbox_covering: has_cov
+            },
+        ) else {
+            return false
+        }
+        let json_str = serialize_geoparquet_meta(meta)
+        let .Ok(parsed) = try parse_geoparquet_meta(json_str) else { return false }
+        if parsed.version != meta.version || parsed.primary_column != meta.primary_column { return false }
+        let .Some(c0) = meta.primary() else { return false }
+        let .Some(c1) = parsed.primary() else { return false }
+        if c0.geometry_types.len() != c1.geometry_types.len() { return false }
+        if c0.covering.is_some() != c1.covering.is_some() { return false }
+        if !bbox_approx_eq(c0.bbox, c1.bbox, 1e-6) { return false }
+
+        // Spatial sort MUST always be an exact bijection over 0..n!
+        let .Ok((bboxes, gopt)) = try compute_feature_bboxes(table, "geometry") else { return false }
+        let ext = gopt ?? geo.BBox.new(-180.0, -90.0, 180.0, 90.0)
+        let mode: SpatialSort = match t.pick(3u64) {
+            0u64 => .Hilbert
+            1u64 => .Quadkey
+            _ => .Str
+        }
+        let perm = spatial_sort_indices(bboxes.view_of(), ext, mode, 10u32, 4)
+        let n = table.row_count()
+        if perm.len() != n { return false }
+        let seen: Set<u64> = Set.new()
+        for idx in perm {
+            if idx >= n { return false }
+            if !seen.insert(idx) { return false }
+        }
+        seen.len() == n
+    }
+}
+
+priv fn draw_fuzz_bytes(mut t: std.Tape) -> Vec<u8> {
+    let mode = t.pick(6u64)
+    let n = t.uint_span(0u64, 160u64)
+    let out: Vec<u8> = Vec.with_capacity(n + 16)
+    // Inject format magic prefixes on some trials to exercise deep binary parser paths!
+    match mode {
+        1u64 => {
+            // FlatGeobuf v3 magic prefix
+            let magic: [u8; 8] = [0x66u8, 0x67u8, 0x62u8, 0x03u8, 0x66u8, 0x67u8, 0x62u8, 0x01u8]
+            for b in magic { out.push(b) }
+        }
+        2u64 => {
+            // Shapefile file code 9994 big-endian
+            out.push(0x00u8); out.push(0x00u8); out.push(0x27u8); out.push(0x0Au8)
+        }
+        3u64 => {
+            // Classic TIFF little-endian header ("II", 42)
+            out.push('I'); out.push('I'); out.push(42u8); out.push(0u8)
+        }
+        4u64 => {
+            // BigTIFF big-endian header ("MM", 43)
+            out.push('M'); out.push('M'); out.push(0u8); out.push(43u8)
+        }
+        5u64 => {
+            // OGC GPB magic ("GP", 0)
+            out.push('G'); out.push('P'); out.push(0u8)
+        }
+        _ => {}
+    }
+    for _i in 0u64..n {
+        out.push(t.uint_span(0u64, 255u64).to_u8())
+    }
+    out
+}
+
+test "pbt corrupt bytes fuzz safety across all binary and text readers" {
+    verify.property(name: "geoio_corrupt_bytes_fuzz_safety", seed: 0x6765_6F07u64, trials: 150u64) { mut t =>
+        let raw = draw_fuzz_bytes(mut t)
+        let v = raw.view_of()
+        let qbox = geo.BBox.new(-10.0, -10.0, 10.0, 10.0)
+
+        // Every reader MUST either succeed or return an Err cleanly — never trap, panic, or OOM!
+        let _ = try read_geojson_bytes(v, .None)
+        let _ = try read_geojson_bytes(v, .Some(qbox))
+        let _ = try read_flatgeobuf_bytes(v, .None)
+        let _ = try read_flatgeobuf_bytes(v, .Some(qbox))
+        let _ = try read_shapefile_bytes(v, .Some(v), .None)
+        let _ = try read_kml_bytes(v, .None)
+        let _ = try read_gpx_bytes(v, .None)
+        let _ = decode_gpb_blob(v)
+        let _ = try inspect_geotiff_bytes(v)
+        let _ = try decompress_tiff_lzw(v, 1024)
+        let _ = try parse_geoparquet_meta(std.text.from_utf8_lossy(v))
+        // GeoPackage SQLite reader on corrupt bytes (sample every 3rd trial to keep runtime snappy)
+        if raw.len() % 3 == 0 {
+            let _ = try list_gpkg_layers_bytes(v)
+            let _ = try read_geopackage_bytes(v, .None, .None)
+        }
+        true
+    }
+}

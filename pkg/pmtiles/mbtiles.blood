@@ -1,0 +1,376 @@
+namespace pmtiles
+
+// ============================================================================
+// Pure-Blood MBTiles 1.3 Reader & Writer (via Blood's `bsqlite` — zero C/C++
+// libsqlite3!). Supports both direct on-disk handles (`MbTilesArchive.open` /
+// `write_file`) and in-memory byte buffers via `provide { std.sys.MemFs }`.
+// Handles standard TMS Y-axis flip: `tms_y = (1 << z) - 1 - y_xyz`.
+// ============================================================================
+
+priv const MBTILES_MAX_ZOOM: u64 = 30u64
+
+/// Open MBTiles 1.3 archive handle backed by pure-Blood `bsqlite` (zero C libsqlite3).
+pub linear struct MbTilesArchive {
+    priv db: bsqlite.Database
+}
+
+priv fn format_f64_clean(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    std.text.show(x)
+}
+
+priv fn finish_mbtiles_stmt(
+    move st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(e) => fail e
+        .WrongOwner(still) => {
+            bsqlite.internal.release_statement(move still)
+            fail bsqlite.Error.Usage
+        }
+    }
+}
+
+priv fn owned_val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Int(x) => "$x"
+        .Real(f) => format_f64_clean(f)
+        _ => ""
+    }
+}
+
+priv fn inspect_mbtiles_db(mut db: bsqlite.Database) -> Metadata needs { std.sys.Fs } fails { Error } {
+    let st = try {
+        db.prepare("SELECT name, value FROM metadata ORDER BY name")?
+    } catch {
+        e => fail .Sqlite { message: "prepare metadata query failed: ${e}" }
+    }
+
+    let run_res = try {
+        let meta = Metadata.new()
+        while st.step(mut db)? is .Row {
+            if st.column_count() < 2 { continue }
+            meta.insert(owned_val_to_str(st.column(0)?), owned_val_to_str(st.column(1)?))
+        }
+        meta
+    }
+
+    let fin_res = try finish_mbtiles_stmt(move st, mut db)
+    match move run_res {
+        .Err(e) => fail .Sqlite { message: "query metadata failed: ${e}" }
+        .Ok(meta) => {
+            if fin_res is .Err(fe) {
+                fail .Sqlite { message: "finish metadata query failed: ${fe}" }
+            }
+            meta
+        }
+    }
+}
+
+priv fn get_mbtiles_tile_db(
+    mut db: bsqlite.Database,
+    z: u64,
+    x: u64,
+    y_xyz: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if z > MBTILES_MAX_ZOOM { return .None }
+    let max_coord = 1u64 << z
+    if x >= max_coord || y_xyz >= max_coord { return .None }
+    let tms_y = (max_coord - 1u64) - y_xyz
+
+    let st = try {
+        db.prepare("SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?")?
+    } catch {
+        e => fail .Sqlite { message: "prepare tile query failed: ${e}" }
+    }
+
+    let run_res = try {
+        st.bind(1, .Int(z.to_i64()))?
+        st.bind(2, .Int(x.to_i64()))?
+        st.bind(3, .Int(tms_y.to_i64()))?
+        let out: Option<Vec<u8>> = if st.step(mut db)? is .Row {
+            if st.column_count() == 0 {
+                .None
+            } else {
+                match st.column(0)? {
+                    .Blob(bs) => .Some(bs.clone())
+                    .Text(bs) => .Some(bs.clone())
+                    _ => .None
+                }
+            }
+        } else {
+            .None
+        }
+        out
+    }
+
+    let fin_res = try finish_mbtiles_stmt(move st, mut db)
+    match move run_res {
+        .Err(e) => fail .Sqlite { message: "query tiles failed: ${e}" }
+        .Ok(out) => {
+            if fin_res is .Err(fe) {
+                fail .Sqlite { message: "finish tile query failed: ${fe}" }
+            }
+            out
+        }
+    }
+}
+
+priv fn write_mbtiles_db(
+    mut db: bsqlite.Database,
+    tiles: [Tile],
+    metadata: [(str, str)],
+) needs { std.sys.Fs } fails { Error } {
+    for t in tiles {
+        let zu = t.z.to_u64()
+        if zu > MBTILES_MAX_ZOOM {
+            fail .InvalidTile { message: "MBTiles zoom ${t.z} exceeds maximum ($MBTILES_MAX_ZOOM)" }
+        }
+        let max_coord = 1u64 << zu
+        if t.x.to_u64() >= max_coord || t.y.to_u64() >= max_coord {
+            fail .InvalidTile { message: "invalid MBTiles coordinate (${t.z}, ${t.x}, ${t.y})" }
+        }
+    }
+
+    let ddl: [str; 3] = [
+        "CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)",
+        "CREATE TABLE IF NOT EXISTS tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles (zoom_level, tile_column, tile_row)",
+    ]
+    for s in ddl {
+        try { let _ = db.exec(s)? } catch {
+            e => fail .Sqlite { message: "init mbtiles schema failed: ${e}" }
+        }
+    }
+
+    try { let _ = db.exec("BEGIN")? } catch {
+        e => fail .Sqlite { message: "BEGIN failed: ${e}" }
+    }
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            let _ = (try db.exec("ROLLBACK")).ok()
+        }
+    }
+
+    try {
+        let _ = db.exec("DELETE FROM metadata")?
+        let _ = db.exec("DELETE FROM tiles")?
+    } catch {
+        e => fail .Sqlite { message: "clear existing mbtiles rows failed: ${e}" }
+    }
+
+    let meta_st = try {
+        db.prepare("INSERT INTO metadata (name, value) VALUES (?, ?)")?
+    } catch {
+        e => fail .Sqlite { message: "prepare metadata insert failed: ${e}" }
+    }
+    let meta_res = try {
+        for kv in metadata {
+            meta_st.bind(1, .Text(std.bytes.of_str(kv.0)))?
+            meta_st.bind(2, .Text(std.bytes.of_str(kv.1)))?
+            while meta_st.step(mut db)? is .Row {}
+            meta_st.reset(mut db)?
+        }
+    }
+    let meta_fin = try finish_mbtiles_stmt(move meta_st, mut db)
+    if meta_res is .Err(e) {
+        fail .Sqlite { message: "insert metadata failed: ${e}" }
+    }
+    if meta_fin is .Err(fe) {
+        fail .Sqlite { message: "finish metadata insert failed: ${fe}" }
+    }
+
+    let tile_st = try {
+        db.prepare("INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)")?
+    } catch {
+        e => fail .Sqlite { message: "prepare tile insert failed: ${e}" }
+    }
+    let tile_res = try {
+        for t in tiles {
+            let zu = t.z.to_u64()
+            let max_coord = 1u64 << zu
+            let tms_y = (max_coord - 1u64) - t.y.to_u64()
+            tile_st.bind(1, .Int(zu.to_i64()))?
+            tile_st.bind(2, .Int(t.x.to_i64()))?
+            tile_st.bind(3, .Int(tms_y.to_i64()))?
+            tile_st.bind(4, .Blob(t.data.clone()))?
+            while tile_st.step(mut db)? is .Row {}
+            tile_st.reset(mut db)?
+        }
+    }
+    let tile_fin = try finish_mbtiles_stmt(move tile_st, mut db)
+    if tile_res is .Err(e) {
+        fail .Sqlite { message: "insert tile failed: ${e}" }
+    }
+    if tile_fin is .Err(fe) {
+        fail .Sqlite { message: "finish tile insert failed: ${fe}" }
+    }
+
+    try { let _ = db.exec("COMMIT")? } catch {
+        e => fail .Sqlite { message: "COMMIT failed: ${e}" }
+    }
+    committed = true
+}
+
+// ============================================================================
+// Reusable On-Disk Handle (`MbTilesArchive`)
+// ============================================================================
+
+/// Open an existing on-disk MBTiles 1.3 archive read-only via `bsqlite.Database.open`.
+pub fn MbTilesArchive.open(path: str) -> MbTilesArchive needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail .Sqlite { message: "mbtiles path must not be empty" }
+    }
+    let db = try {
+        bsqlite.Database.open(path)?
+    } catch {
+        e => fail .Sqlite { message: "open mbtiles '$path' failed: ${e}" }
+    }
+    MbTilesArchive { db: move db }
+}
+
+/// Close an open `MbTilesArchive` handle and release its underlying `bsqlite.Database`.
+pub fn MbTilesArchive.close(move a: MbTilesArchive) needs { std.sys.Fs } {
+    let MbTilesArchive { db } = move a
+    bsqlite.Database.close(move db)
+}
+
+/// Read all `metadata(name, value)` entries from an open `MbTilesArchive`.
+pub fn MbTilesArchive.metadata(mut a: MbTilesArchive) -> Metadata needs { std.sys.Fs } fails { Error } {
+    inspect_mbtiles_db(mut a.db)?
+}
+
+/// Fetch a single tile by XYZ slippy coordinates `(z, x, y_xyz)` from an open `MbTilesArchive`
+/// (automatically converting to MBTiles TMS `tile_row = (1 << z) - 1 - y_xyz`).
+pub fn MbTilesArchive.get_tile(
+    mut a: MbTilesArchive,
+    z: u64,
+    x: u64,
+    y_xyz: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    get_mbtiles_tile_db(mut a.db, z, x, y_xyz)?
+}
+
+/// Fetch a single tile by `TileCoord` from an open `MbTilesArchive`.
+pub fn MbTilesArchive.get_coord(
+    mut a: MbTilesArchive,
+    coord: TileCoord,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    a.get_tile(coord.z.to_u64(), coord.x.to_u64(), coord.y.to_u64())?
+}
+
+// ============================================================================
+// In-Memory MBTiles Byte Helpers (via `provide { std.sys.MemFs }`)
+// ============================================================================
+
+/// Read all `metadata(name, value)` entries from an in-memory MBTiles SQLite buffer.
+pub fn MbTilesArchive.read_metadata_bytes(bytes: [u8]) -> Metadata fails { Error } {
+    provide { std.sys.MemFs } {
+        let db = try {
+            bsqlite.Database.open_memory(bytes, .Reader)?
+        } catch {
+            e => fail .Sqlite { message: "open mbtiles failed: ${e}" }
+        }
+        defer { bsqlite.Database.close(move db) }
+        inspect_mbtiles_db(mut db)?
+    }
+}
+
+/// Fetch a single XYZ tile `(z, x, y_xyz)` from an in-memory MBTiles SQLite buffer
+/// (automatically converting to MBTiles TMS `tile_row = (1 << z) - 1 - y_xyz`).
+pub fn MbTilesArchive.get_tile_bytes(
+    bytes: [u8],
+    z: u64,
+    x: u64,
+    y_xyz: u64,
+) -> Option<Vec<u8>> fails { Error } {
+    if z > MBTILES_MAX_ZOOM { return .None }
+    let max_coord = 1u64 << z
+    if x >= max_coord || y_xyz >= max_coord { return .None }
+
+    provide { std.sys.MemFs } {
+        let db = try {
+            bsqlite.Database.open_memory(bytes, .Reader)?
+        } catch {
+            e => fail .Sqlite { message: "open mbtiles failed: ${e}" }
+        }
+        defer { bsqlite.Database.close(move db) }
+        get_mbtiles_tile_db(mut db, z, x, y_xyz)?
+    }
+}
+
+/// Encode a spec-compliant MBTiles 1.3 SQLite archive into memory from XYZ `tiles` and `metadata`
+/// pairs (converting each tile's XYZ `y` to TMS `tile_row = (1 << z) - 1 - y`).
+pub fn MbTilesArchive.encode_bytes(
+    tiles: [Tile],
+    metadata: [(str, str)],
+) -> Vec<u8> fails { Error } {
+    provide { std.sys.MemFs } {
+        let db = try {
+            bsqlite.Database.open_rw("/out.mbtiles")?
+        } catch {
+            e => fail .Sqlite { message: "create MemFs mbtiles failed: ${e}" }
+        }
+        let wres = try write_mbtiles_db(mut db, tiles, metadata)
+        bsqlite.Database.close(move db)
+        if wres is .Err(e) { fail e }
+
+        try {
+            std.sys.Fs.read("/out.mbtiles")?
+        } catch {
+            e => fail .Sqlite { message: "read MemFs mbtiles failed: ${e}" }
+        }
+    }
+}
+
+// ============================================================================
+// Direct On-Disk MBTiles Convenience Helpers (`bsqlite.Database.open` / `open_rw`)
+// ============================================================================
+
+/// Read all `metadata(name, value)` entries directly from an on-disk MBTiles file.
+pub fn MbTilesArchive.read_metadata_file(path: str) -> Metadata needs { std.sys.Fs } fails { Error } {
+    let a = MbTilesArchive.open(path)?
+    defer { MbTilesArchive.close(move a) }
+    a.metadata()?
+}
+
+/// Fetch a single XYZ tile `(z, x, y_xyz)` directly from an on-disk MBTiles file via
+/// `bsqlite.Database.open` + index point seek (zero full-file copy!).
+pub fn MbTilesArchive.get_tile_file(
+    path: str,
+    z: u64,
+    x: u64,
+    y_xyz: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if z > MBTILES_MAX_ZOOM { return .None }
+    let max_coord = 1u64 << z
+    if x >= max_coord || y_xyz >= max_coord { return .None }
+
+    let a = MbTilesArchive.open(path)?
+    defer { MbTilesArchive.close(move a) }
+    a.get_tile(z, x, y_xyz)?
+}
+
+/// Write a spec-compliant MBTiles 1.3 archive directly to an on-disk file via
+/// `bsqlite.Database.open_rw` (zero whole-file memory copy!).
+pub fn MbTilesArchive.write_file(
+    path: str,
+    tiles: [Tile],
+    metadata: [(str, str)],
+) needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail .Sqlite { message: "mbtiles path must not be empty" }
+    }
+    let db = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        e => fail .Sqlite { message: "open_rw mbtiles '$path' failed: ${e}" }
+    }
+    defer { bsqlite.Database.close(move db) }
+    write_mbtiles_db(mut db, tiles, metadata)?
+}

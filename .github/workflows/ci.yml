@@ -20,7 +20,7 @@ jobs:
   verify:
     name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -74,5 +74,5 @@ jobs:
           blood --version
           blood pkg fetch
           blood check --all-errors
-          blood lint geo
+          blood lint pkg
           blood test

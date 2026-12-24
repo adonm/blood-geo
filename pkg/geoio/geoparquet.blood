@@ -1,0 +1,740 @@
+namespace geoio
+
+// ============================================================================
+// Pure-Blood GeoParquet 1.0 / 1.1 / 2.0 Metadata Parser & Serializer +
+// Hilbert / Quadkey / STR Spatial Sorting & BBox Utilities
+// Zero SQL/Parquet engine dependency — works cleanly with any Parquet backend!
+// ============================================================================
+
+/// Spatial ordering strategy for row-group locality optimization.
+@derive(Copy, Eq, Show)
+pub enum SpatialSort {
+    None
+    Hilbert
+    Quadkey
+    Str
+}
+
+/// GeoParquet specification version target.
+@derive(Copy, Eq, Show)
+pub enum GeoParquetVersion {
+    V1_0
+    V1_1
+    V2_0
+    ParquetGeoOnly
+}
+
+pub fn GeoParquetVersion.parse(s: str) -> GeoParquetVersion {
+    let low = ascii_lower(s.trim())
+    if low == "1.0" || low == "1.0.0" || low == "v1.0" {
+        return .V1_0
+    }
+    if low == "1.1" || low == "1.1.0" || low == "v1" || low == "v1.1" {
+        return .V1_1
+    }
+    if low == "parquet-geo-only" || low == "parquet_geo_only" || low == "native" || low == "geo-only" || low == "none" {
+        return .ParquetGeoOnly
+    }
+    .V2_0
+}
+
+pub fn GeoParquetVersion.as_str(v: GeoParquetVersion) -> str {
+    match v {
+        .V1_0 => "1.0.0"
+        .V1_1 => "1.1.0"
+        .V2_0 => "2.0.0"
+        .ParquetGeoOnly => "parquet-geo-only"
+    }
+}
+
+/// GeoParquet 1.1 `covering.bbox` column-path descriptor (`xmin`, `ymin`, `xmax`, `ymax`).
+@derive(Eq, Show)
+pub struct GeoColumnCovering {
+    pub xmin: Vec<str> = ["bbox", "xmin"]
+    pub ymin: Vec<str> = ["bbox", "ymin"]
+    pub xmax: Vec<str> = ["bbox", "xmax"]
+    pub ymax: Vec<str> = ["bbox", "ymax"]
+}
+
+/// Per-column metadata inside the GeoParquet `"geo"` JSON object (`columns.<name>`).
+@derive(Show)
+pub struct GeoColumnMeta {
+    pub name: str
+    pub encoding: str = "WKB"
+    pub geometry_types: Vec<str> = []
+    pub crs_json: Option<str> = .None
+    pub orientation: Option<str> = .None
+    pub edges: Option<str> = .None
+    pub bbox: Option<geo.BBox> = .None
+    pub covering: Option<GeoColumnCovering> = .None
+}
+
+/// Parsed or constructed GeoParquet 1.0 / 1.1 / 2.0 `"geo"` metadata block.
+@derive(Show)
+pub struct GeoParquetMeta {
+    pub version: str
+    pub primary_column: str
+    pub columns: Vec<GeoColumnMeta> = []
+}
+
+pub fn GeoParquetMeta.parsed_version(m: GeoParquetMeta) -> GeoParquetVersion {
+    GeoParquetVersion.parse(m.version)
+}
+
+pub fn GeoParquetMeta.find_column(m: GeoParquetMeta, name: str) -> Option<GeoColumnMeta> {
+    for c in m.columns {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn GeoParquetMeta.primary(m: GeoParquetMeta) -> Option<GeoColumnMeta> {
+    m.find_column(m.primary_column)
+}
+
+/// Options for building a `GeoParquetMeta` header from a `FeatureTable`.
+@derive(Eq, Show)
+pub struct GeoParquetMetaOptions {
+    pub version: GeoParquetVersion = .V2_0
+    pub geom_col: str = ""
+    pub crs: str = "EPSG:4326"
+    pub is_geography: bool = false
+    pub has_bbox_covering: bool = false
+}
+
+/// Physical Parquet file context supplied to `audit_geoparquet_meta`.
+@derive(Eq, Show)
+pub struct GeoParquetAuditContext {
+    pub has_native_geo_type: bool = false
+    pub has_geo_statistics: bool = false
+    pub geom_codec: str = "ZSTD"
+    pub num_rows: u64 = 0
+}
+
+/// One audit item returned by `audit_geoparquet_meta`.
+@derive(Eq, Show)
+pub struct GeoCheckItem {
+    pub check: str
+    pub status: str // "PASS" | "WARN" | "FAIL"
+    pub detail: str
+}
+
+/// Decode an ISO WKB geometry type code to its GeoParquet geometry type label (e.g. `"Point"`).
+pub fn iso_geom_type_label(code: i32) -> Option<str> {
+    let base = code % 1000
+    let suffix = match code / 1000 {
+        1 => " Z"
+        2 => " M"
+        3 => " ZM"
+        _ => ""
+    }
+    match base {
+        1 => .Some("Point$suffix")
+        2 => .Some("LineString$suffix")
+        3 => .Some("Polygon$suffix")
+        4 => .Some("MultiPoint$suffix")
+        5 => .Some("MultiLineString$suffix")
+        6 => .Some("MultiPolygon$suffix")
+        7 => .Some("GeometryCollection$suffix")
+        _ => .None
+    }
+}
+
+/// Inspect WKB header bytes and return the GeoParquet geometry type name (zero full decode).
+pub fn wkb_geom_type_label(wkb: [u8]) -> Option<str> {
+    if wkb.len() < 5 { return .None }
+    let le = wkb[0] == 1u8
+    let raw_t: u32 = if le {
+        wkb[1].to_u32() | (wkb[2].to_u32() << 8) | (wkb[3].to_u32() << 16) | (wkb[4].to_u32() << 24)
+    } else {
+        (wkb[1].to_u32() << 24) | (wkb[2].to_u32() << 16) | (wkb[3].to_u32() << 8) | wkb[4].to_u32()
+    }
+    // Handle PostGIS EWKB Z/M high-bit flags as well as ISO 1000/2000/3000 codes.
+    let ewkb_z = (raw_t & 0x8000_0000u32) != 0u32
+    let ewkb_m = (raw_t & 0x4000_0000u32) != 0u32
+    let stripped = raw_t & 0x1FFF_FFFFu32
+    let base = (stripped % 1000u32).to_i32()
+    let dim_code: i32 = if ewkb_z && ewkb_m {
+        3000
+    } else if ewkb_z {
+        1000
+    } else if ewkb_m {
+        2000
+    } else {
+        ((stripped / 1000u32) * 1000u32).to_i32()
+    }
+    iso_geom_type_label(base + dim_code)
+}
+
+priv fn parse_str_array(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let mut_c = cur
+    loop {
+        let nx: Option<std.json.Cursor> = try { mut_c.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(el) = nx else { break }
+        if (try el.as_str()).ok() is .Some(s) { out.push(move s) }
+    }
+    out
+}
+
+priv fn opt_cursor_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { cur.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn parse_covering_bbox(cur: std.json.Cursor) -> Option<GeoColumnCovering> {
+    let .Some(bc) = opt_cursor_field(cur, "bbox") else { return .None }
+    let .Some(c0) = opt_cursor_field(bc, "xmin") else { return .None }
+    let .Some(c1) = opt_cursor_field(bc, "ymin") else { return .None }
+    let .Some(c2) = opt_cursor_field(bc, "xmax") else { return .None }
+    let .Some(c3) = opt_cursor_field(bc, "ymax") else { return .None }
+    let xmin = parse_str_array(c0)
+    let ymin = parse_str_array(c1)
+    let xmax = parse_str_array(c2)
+    let ymax = parse_str_array(c3)
+    if xmin.is_empty() || ymin.is_empty() || xmax.is_empty() || ymax.is_empty() {
+        return .None
+    }
+    .Some(GeoColumnCovering { xmin: move xmin, ymin: move ymin, xmax: move xmax, ymax: move ymax })
+}
+
+/// Parse a GeoParquet 1.0 / 1.1 / 2.0 `"geo"` JSON metadata string into `GeoParquetMeta`.
+pub fn parse_geoparquet_meta(geo_json: str) -> GeoParquetMeta fails { Error } {
+    let trimmed = geo_json.trim()
+    if trimmed.is_empty() {
+        fail .Invalid { format: "GeoParquet", message: "empty geo metadata JSON" }
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind = try { cur.kind()? } catch {
+        e => fail .Invalid { format: "GeoParquet", message: "invalid geo JSON: ${e.format()}" }
+    }
+    if !(kind is .Object) {
+        fail .Invalid { format: "GeoParquet", message: "geo metadata root must be a JSON object" }
+    }
+
+    let version = (try cur.str_or("version", "")).ok() ?? ""
+    let primary_column = (try cur.str_or("primary_column", "")).ok() ?? ""
+    if version.is_empty() {
+        fail .Invalid { format: "GeoParquet", message: "missing required 'version' field" }
+    }
+    if primary_column.is_empty() {
+        fail .Invalid { format: "GeoParquet", message: "missing required 'primary_column' field" }
+    }
+
+    let columns: Vec<GeoColumnMeta> = []
+    let cols_opt: Option<std.json.Cursor> = try { cur.opt_field("columns")? } catch {
+        e => fail .Invalid { format: "GeoParquet", message: "invalid 'columns' object: ${e.format()}" }
+    }
+    let .Some(cols_c) = cols_opt else {
+        fail .Invalid { format: "GeoParquet", message: "missing required 'columns' object" }
+    }
+    let mut_cols = cols_c
+    loop {
+        let entry: Option<std.json.Field> = try { mut_cols.next_field()? } catch {
+            e => fail .Invalid { format: "GeoParquet", message: "malformed columns entry: ${e.format()}" }
+        }
+        let .Some(f) = entry else { break }
+        let col_name = (try f.key_str()).ok() ?? std.text.from_utf8_lossy(f.key_raw)
+        let gc = f.value
+
+        let encoding = (try gc.str_or("encoding", "WKB")).ok() ?? "WKB"
+        let geometry_types: Vec<str> = match opt_cursor_field(gc, "geometry_types") {
+            .Some(gtc) => parse_str_array(gtc)
+            .None => []
+        }
+        let orientation: Option<str> = (try gc.opt_str("orientation")).ok() ?? .None
+        let edges: Option<str> = (try gc.opt_str("edges")).ok() ?? .None
+
+        let crs_json: Option<str> = match opt_cursor_field(gc, "crs") {
+            .Some(cc) => match (try cc.kind()).ok() {
+                .Some(.Null) | .None => .None
+                _ => try {
+                    let raw_crs = cc.raw()?
+                    .Some(std.text.from_utf8_lossy(raw_crs))
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+            }
+            .None => .None
+        }
+
+        let bbox: Option<geo.BBox> = match opt_cursor_field(gc, "bbox") {
+            .Some(bbc) => {
+                let mut_bb = bbc
+                let vals: Vec<f64> = []
+                loop {
+                    let nx: Option<std.json.Cursor> = try { mut_bb.next_elem()? } catch {
+                        std.json.Bad { .. } => .None
+                    }
+                    let .Some(el) = nx else { break }
+                    if (try el.as_f64()).ok() is .Some(fv) { vals.push(fv) }
+                }
+                if vals.len() >= 6 {
+                    // 3D bbox [xmin, ymin, zmin, xmax, ymax, zmax]
+                    .Some(geo.BBox.new(vals[0], vals[1], vals[3], vals[4]))
+                } else if vals.len() >= 4 {
+                    .Some(geo.BBox.new(vals[0], vals[1], vals[2], vals[3]))
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+
+        let covering: Option<GeoColumnCovering> = match opt_cursor_field(gc, "covering") {
+            .Some(covc) => parse_covering_bbox(covc)
+            .None => .None
+        }
+
+        columns.push(GeoColumnMeta {
+            name: move col_name
+            encoding: move encoding
+            geometry_types: move geometry_types
+            crs_json: move crs_json
+            orientation: move orientation
+            edges: move edges
+            bbox
+            covering: move covering
+        })
+    }
+
+    GeoParquetMeta {
+        version: move version
+        primary_column: move primary_column
+        columns: move columns
+    }
+}
+
+priv fn push_str_array_json(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Serialize a `GeoParquetMeta` struct into a canonical GeoParquet 1.0 / 1.1 / 2.0 `"geo"` JSON string.
+pub fn serialize_geoparquet_meta(meta: GeoParquetMeta) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":")
+    std.json.push_str(mut out, meta.version)
+    out.push_str(",\"primary_column\":")
+    std.json.push_str(mut out, meta.primary_column)
+    out.push_str(",\"columns\":{")
+    for ci in 0..meta.columns.len() {
+        if ci > 0 { out.push_byte(',') }
+        let c = meta.columns[ci]
+        std.json.push_str(mut out, c.name)
+        out.push_str(":{\"encoding\":")
+        std.json.push_str(mut out, c.encoding)
+        out.push_str(",\"geometry_types\":")
+        push_str_array_json(mut out, c.geometry_types.view_of())
+        if c.orientation is .Some(ori) {
+            out.push_str(",\"orientation\":")
+            std.json.push_str(mut out, ori)
+        }
+        if c.edges is .Some(ed) {
+            out.push_str(",\"edges\":")
+            std.json.push_str(mut out, ed)
+        }
+        if c.bbox is .Some(b) {
+            out.push_str(",\"bbox\":[")
+            out.push_str(format_f64_clean(b.min_x))
+            out.push_byte(',')
+            out.push_str(format_f64_clean(b.min_y))
+            out.push_byte(',')
+            out.push_str(format_f64_clean(b.max_x))
+            out.push_byte(',')
+            out.push_str(format_f64_clean(b.max_y))
+            out.push_byte(']')
+        }
+        if c.covering is .Some(cov) {
+            out.push_str(",\"covering\":{\"bbox\":{\"xmin\":")
+            push_str_array_json(mut out, cov.xmin.view_of())
+            out.push_str(",\"ymin\":")
+            push_str_array_json(mut out, cov.ymin.view_of())
+            out.push_str(",\"xmax\":")
+            push_str_array_json(mut out, cov.xmax.view_of())
+            out.push_str(",\"ymax\":")
+            push_str_array_json(mut out, cov.ymax.view_of())
+            out.push_str("}}")
+        }
+        if c.crs_json is .Some(proj_json) {
+            out.push_str(",\"crs\":")
+            out.push_str(proj_json)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+/// Compute per-row bounding boxes and the global bounding box across a `FeatureTable`'s geometry column.
+pub fn compute_feature_bboxes(
+    table: FeatureTable,
+    geom_col: str,
+) -> (Vec<Option<geo.BBox>>, Option<geo.BBox>) fails { Error } {
+    let .Some(gidx) = detect_geom_col(table, geom_col) else {
+        fail .Invalid { format: "GeoParquet", message: "no geometry column found in table" }
+    }
+    let n = table.rows.len()
+    let row_bboxes: Vec<Option<geo.BBox>> = Vec.with_capacity(n)
+    let global_bbox: Option<geo.BBox> = .None
+    for r in 0..n {
+        let bb: Option<geo.BBox> = match table.get(r, gidx) {
+            .Bytes(bs) => geo.wkb_bbox(bs.view_of())
+            .Text(wkt) => match (try geo.parse_wkt(wkt)).ok() {
+                .Some(g) => g.bbox()
+                .None => .None
+            }
+            _ => .None
+        }
+        if bb is .Some(b) {
+            global_bbox = match global_bbox {
+                .Some(gb) => .Some(gb.union(b))
+                .None => .Some(b)
+            }
+        }
+        row_bboxes.push(bb)
+    }
+    (move row_bboxes, global_bbox)
+}
+
+/// Build spec-compliant GeoParquet 1.0 / 1.1 / 2.0 metadata directly from a `FeatureTable`.
+pub fn build_geoparquet_meta(
+    table: FeatureTable,
+    options: GeoParquetMetaOptions,
+) -> GeoParquetMeta fails { Error } {
+    let .Some(gidx) = detect_geom_col(table, options.geom_col) else {
+        fail .Invalid { format: "GeoParquet", message: "no geometry column found in table" }
+    }
+    let geom_col_name = table.fields[gidx].name.clone()
+    let seen_types: Set<str> = Set.new()
+    let geom_types: Vec<str> = []
+    let global_bbox: Option<geo.BBox> = .None
+
+    for r in 0..table.rows.len() {
+        let bb: Option<geo.BBox> = match table.get(r, gidx) {
+            .Bytes(bs) => {
+                if wkb_geom_type_label(bs.view_of()) is .Some(lbl) {
+                    if seen_types.insert(lbl.clone()) { geom_types.push(move lbl) }
+                }
+                geo.wkb_bbox(bs.view_of())
+            }
+            .Text(wkt) => match (try geo.parse_wkt(wkt)).ok() {
+                .Some(g) => {
+                    let lbl = g.type_name()
+                    if seen_types.insert(lbl.clone()) { geom_types.push(move lbl) }
+                    g.bbox()
+                }
+                .None => .None
+            }
+            _ => .None
+        }
+        if bb is .Some(b) {
+            global_bbox = match global_bbox {
+                .Some(gb) => .Some(gb.union(b))
+                .None => .Some(b)
+            }
+        }
+    }
+
+    let col = GeoColumnMeta {
+        name: geom_col_name.clone()
+        encoding: "WKB"
+        geometry_types: move geom_types
+        crs_json: geo.crs_to_projjson(options.crs)
+        orientation: .None
+        edges: if options.is_geography { .Some("spherical") } else { .None }
+        bbox: global_bbox
+        covering: if options.has_bbox_covering { .Some(GeoColumnCovering {}) } else { .None }
+    }
+    GeoParquetMeta {
+        version: options.version.as_str()
+        primary_column: move geom_col_name
+        columns: [move col]
+    }
+}
+
+/// Compute a 2D Hilbert-curve row permutation over `bboxes` within `extent` (nulls sort last).
+pub fn hilbert_sort_indices(bboxes: [Option<geo.BBox>], extent: geo.BBox) -> Vec<u64> {
+    let n = bboxes.len()
+    let keys: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for r in 0..n {
+        let hk: u64 = match bboxes[r] {
+            .Some(b) => geo.hilbert_encode_2d(
+                (b.min_x + b.max_x) * 0.5,
+                (b.min_y + b.max_y) * 0.5,
+                extent,
+            )
+            .None => std.u64.MAX
+        }
+        keys.push((r, hk))
+    }
+    keys.sort_by { a, b =>
+        let c = a.1.cmp(b.1)
+        if c is .Equal { a.0.cmp(b.0) } else { c }
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for k in keys { out.push(k.0) }
+    out
+}
+
+/// Compute a spatial ordering row permutation (`Hilbert`, `Quadkey`, `Str`, or identity for `None`).
+pub fn spatial_sort_indices(
+    bboxes: [Option<geo.BBox>],
+    extent: geo.BBox,
+    sort: SpatialSort,
+    quadkey_zoom: u32,
+    str_group_size: u64,
+) -> Vec<u64> {
+    let n = bboxes.len()
+    match sort {
+        .None => {
+            let id: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { id.push(i) }
+            id
+        }
+        .Hilbert => hilbert_sort_indices(bboxes, extent)
+        .Quadkey => {
+            let keys: Vec<(u64, str)> = Vec.with_capacity(n)
+            for r in 0..n {
+                let qk = match bboxes[r] {
+                    .Some(b) => geo.quadkey_encode(
+                        (b.min_x + b.max_x) * 0.5,
+                        (b.min_y + b.max_y) * 0.5,
+                        quadkey_zoom,
+                    )
+                    .None => "~~~~"
+                }
+                keys.push((r, move qk))
+            }
+            keys.sort_by { a, b =>
+                let c = a.1.cmp(b.1)
+                if c is .Equal { a.0.cmp(b.0) } else { c }
+            }
+            let out: Vec<u64> = Vec.with_capacity(n)
+            for k in keys { out.push(k.0) }
+            out
+        }
+        .Str => geo.str_order_indices(bboxes, if str_group_size > 0 { str_group_size } else { 65536 })
+    }
+}
+
+/// Spatially sort the rows of a `FeatureTable` by Hilbert curve, Quadkey, or STR order.
+pub fn sort_feature_table(
+    table: FeatureTable,
+    geom_col: str,
+    sort: SpatialSort,
+    quadkey_zoom: u32,
+    str_group_size: u64,
+) -> FeatureTable fails { Error } {
+    if sort is .None || table.rows.len() <= 1 {
+        return table.clone()
+    }
+    let (bboxes, global_opt) = compute_feature_bboxes(table, geom_col)?
+    let extent = global_opt ?? geo.BBox.new(-180.0, -90.0, 180.0, 90.0)
+    let perm = spatial_sort_indices(bboxes.view_of(), extent, sort, quadkey_zoom, str_group_size)
+    table.select_rows(perm.view_of())
+}
+
+priv fn is_bbox_col_name(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "bbox.xmin" || low == "bbox.ymin" || low == "bbox.xmax" || low == "bbox.ymax"
+        || low == "bbox_xmin" || low == "bbox_ymin" || low == "bbox_xmax" || low == "bbox_ymax"
+}
+
+/// Remove synthetic `bbox.*` / `bbox_*` covering columns from a `FeatureTable`.
+pub fn strip_bbox_columns(table: FeatureTable) -> FeatureTable {
+    let keep_idxs: Vec<u64> = []
+    let new_fields: Vec<Field> = []
+    for ci in 0..table.fields.len() {
+        if !is_bbox_col_name(table.fields[ci].name) {
+            keep_idxs.push(ci)
+            new_fields.push(table.fields[ci].clone())
+        }
+    }
+    let new_rows: Vec<FeatureRow> = Vec.with_capacity(table.rows.len())
+    for r in 0..table.rows.len() {
+        let vals: Vec<FieldValue> = Vec.with_capacity(keep_idxs.len())
+        for ci in keep_idxs { vals.push(table.get(r, ci)) }
+        new_rows.push(FeatureRow { values: move vals })
+    }
+    FeatureTable { fields: move new_fields, rows: move new_rows }
+}
+
+/// Append GeoParquet 1.1 covering bbox columns (`bbox.xmin`, `bbox.ymin`, `bbox.xmax`, `bbox.ymax`)
+/// computed from each row's geometry (replacing any existing bbox columns).
+pub fn add_bbox_columns(
+    table: FeatureTable,
+    geom_col: str,
+) -> FeatureTable fails { Error } {
+    let (bboxes, _) = compute_feature_bboxes(table, geom_col)?
+    let base = strip_bbox_columns(table)
+    base.fields.push(Field { name: "bbox.xmin", ty: .Float64 })
+    base.fields.push(Field { name: "bbox.ymin", ty: .Float64 })
+    base.fields.push(Field { name: "bbox.xmax", ty: .Float64 })
+    base.fields.push(Field { name: "bbox.ymax", ty: .Float64 })
+    for r in 0..base.rows.len() {
+        match bboxes[r] {
+            .Some(b) => {
+                base.rows[r].values.push(.Float64(b.min_x))
+                base.rows[r].values.push(.Float64(b.min_y))
+                base.rows[r].values.push(.Float64(b.max_x))
+                base.rows[r].values.push(.Float64(b.max_y))
+            }
+            .None => {
+                base.rows[r].values.push(.Null)
+                base.rows[r].values.push(.Null)
+                base.rows[r].values.push(.Null)
+                base.rows[r].values.push(.Null)
+            }
+        }
+    }
+    base
+}
+
+/// Filter a `FeatureTable` to rows whose geometry bounding box intersects `query`.
+pub fn filter_table_bbox(
+    table: FeatureTable,
+    geom_col: str,
+    query: geo.BBox,
+) -> FeatureTable fails { Error } {
+    let (bboxes, _) = compute_feature_bboxes(table, geom_col)?
+    let keep: Vec<u64> = []
+    for r in 0..bboxes.len() {
+        if bboxes[r] is .Some(b) && b.intersects(query) {
+            keep.push(r)
+        }
+    }
+    table.select_rows(keep.view_of())
+}
+
+/// Run best-practices GeoParquet 1.0 / 1.1 / 2.0 / `parquet-geo-only` metadata & layout checks.
+pub fn audit_geoparquet_meta(
+    meta: GeoParquetMeta,
+    row_group_bboxes: [geo.BBox],
+    ctx: GeoParquetAuditContext,
+) -> Vec<GeoCheckItem> {
+    let out: Vec<GeoCheckItem> = []
+    let primary_opt = meta.primary()
+    let is_geography = match primary_opt {
+        .Some(c) => match c.edges {
+            .Some(ed) => ascii_lower(ed) == "spherical"
+            .None => false
+        }
+        .None => false
+    }
+    let has_bbox_covering = match primary_opt {
+        .Some(c) => c.covering.is_some()
+        .None => false
+    }
+
+    if meta.version.starts_with("2.") {
+        if ctx.has_native_geo_type {
+            let gkind = if is_geography { "GEOGRAPHY" } else { "GEOMETRY" }
+            out.push(GeoCheckItem {
+                check: "geo_metadata"
+                status: "PASS"
+                detail: "GeoParquet v${meta.version} + native Parquet $gkind logical type on '${meta.primary_column}'"
+            })
+        } else {
+            out.push(GeoCheckItem {
+                check: "geo_metadata"
+                status: "FAIL"
+                detail: "GeoParquet v${meta.version} requires native Parquet GEOMETRY/GEOGRAPHY logical type"
+            })
+        }
+    } else if meta.version == "parquet-geo-only" && ctx.has_native_geo_type {
+        let gkind = if is_geography { "GEOGRAPHY" } else { "GEOMETRY" }
+        out.push(GeoCheckItem {
+            check: "geo_metadata"
+            status: "PASS"
+            detail: "parquet-geo-only: native Parquet $gkind logical type on '${meta.primary_column}'"
+        })
+    } else if !meta.version.is_empty() && !meta.primary_column.is_empty() && primary_opt.is_some() {
+        let enc = match primary_opt {
+            .Some(c) => c.encoding
+            .None => "WKB"
+        }
+        out.push(GeoCheckItem {
+            check: "geo_metadata"
+            status: "PASS"
+            detail: "GeoParquet v${meta.version}, primary_column='${meta.primary_column}', encoding=$enc"
+        })
+    } else {
+        out.push(GeoCheckItem {
+            check: "geo_metadata"
+            status: "FAIL"
+            detail: "missing valid GeoParquet metadata or primary column entry"
+        })
+    }
+
+    if ctx.has_geo_statistics {
+        out.push(GeoCheckItem {
+            check: "spatial_statistics"
+            status: "PASS"
+            detail: "native Parquet GeospatialStatistics present for row-group pruning"
+        })
+    } else if has_bbox_covering {
+        out.push(GeoCheckItem {
+            check: "spatial_statistics"
+            status: "PASS"
+            detail: "GeoParquet 1.1 covering bbox struct present for row-group pruning"
+        })
+    } else {
+        out.push(GeoCheckItem {
+            check: "spatial_statistics"
+            status: "WARN"
+            detail: "no native GeospatialStatistics or bbox covering present"
+        })
+    }
+
+    if ascii_lower(ctx.geom_codec) == "zstd" {
+        out.push(GeoCheckItem {
+            check: "compression"
+            status: "PASS"
+            detail: "geometry column uses ZSTD compression"
+        })
+    } else {
+        out.push(GeoCheckItem {
+            check: "compression"
+            status: "WARN"
+            detail: "geometry codec is ${ctx.geom_codec}; ZSTD recommended"
+        })
+    }
+
+    let num_rgs = row_group_bboxes.len()
+    let avg_rg = if num_rgs > 0 { ctx.num_rows / num_rgs } else { 0 }
+    if ctx.num_rows == 0 || num_rgs == 0 || (avg_rg >= 100 && avg_rg <= 1_000_000) {
+        out.push(GeoCheckItem {
+            check: "row_groups"
+            status: "PASS"
+            detail: "$num_rgs row group(s), ~$avg_rg rows/group"
+        })
+    } else {
+        out.push(GeoCheckItem {
+            check: "row_groups"
+            status: "WARN"
+            detail: "$num_rgs row group(s), ~$avg_rg rows/group (target 10K-250K)"
+        })
+    }
+
+    let score = geo.spatial_clustering_score(row_group_bboxes)
+    let score_str = format_f64_clean(score)
+    if score >= 0.5 || num_rgs <= 1 {
+        out.push(GeoCheckItem {
+            check: "spatial_ordering"
+            status: "PASS"
+            detail: "spatial locality score=$score_str (Hilbert/STR well-clustered)"
+        })
+    } else {
+        out.push(GeoCheckItem {
+            check: "spatial_ordering"
+            status: "WARN"
+            detail: "spatial locality score=$score_str; sort with Hilbert or STR"
+        })
+    }
+    out
+}
