@@ -1095,3 +1095,19 @@ test "pbt corrupt bytes fuzz safety across all binary and text readers" {
         true
     }
 }
+
+test "geotiff predictor 2 undoes horizontal differencing for uint16 samples" {
+    // One row, 4 uint16 pixels: stored differences [1000, 500, 65500, 200]
+    // decode to [1000, 1500, 1464, 1664] (wrapping modulo 65536).
+    let raw: Vec<u8> = [
+        0xE8u8, 0x03u8, // 1000
+        0xF4u8, 0x01u8, // +500
+        0xDCu8, 0xFFu8, // -36 as u16 difference
+        0xC8u8, 0x00u8, // +200
+    ]
+    apply_predictor2(mut raw, 4, 1, 1, 2)
+    assert le_u16(raw.view_of(), 0) == 1000u16
+    assert le_u16(raw.view_of(), 2) == 1500u16
+    assert le_u16(raw.view_of(), 4) == 1464u16
+    assert le_u16(raw.view_of(), 6) == 1664u16
+}
