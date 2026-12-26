@@ -542,6 +542,43 @@ priv fn decode_sample_f64(buf: [u8], off: u64, bps: u64, sample_fmt: u16) -> f64
     0.0
 }
 
+/// Undo TIFF Predictor 2 (horizontal differencing) in one decoded tile/strip.
+/// Each integer sample after the first in a row stores the difference from the
+/// previous sample of the same band, modulo 2^bits_per_sample. Samples are
+/// little-endian, matching `decode_sample_f64`. Predictor 2 is defined for
+/// integer samples; floating-point data uses Predictor 3 instead.
+priv fn apply_predictor2(
+    mut raw: Vec<u8>,
+    tile_width: u64,
+    tile_height: u64,
+    bands: u64,
+    sample_bytes: u64,
+) {
+    if bands == 0 || sample_bytes == 0 || sample_bytes > 8 { return }
+    let pixel_stride = sample_bytes * bands
+    for ly in 0..tile_height {
+        let row_off = ly * tile_width * pixel_stride
+        for lx in 1..tile_width {
+            for b in 0..bands {
+                let idx = row_off + lx * pixel_stride + b * sample_bytes
+                let prev = idx - pixel_stride
+                if idx + sample_bytes > raw.len() { continue }
+                let cur: u64 = 0
+                let old: u64 = 0
+                for k in 0..sample_bytes {
+                    cur |= raw[idx + k].to_u64() << (k * 8)
+                    old |= raw[prev + k].to_u64() << (k * 8)
+                }
+                let mask = if sample_bytes >= 8 { u64.MAX } else { (1u64 << (sample_bytes * 8)) - 1 }
+                let value = (cur + old) & mask
+                for k in 0..sample_bytes {
+                    raw[idx + k] = ((value >> (k * 8)) & 0xFFu64).to_u8()
+                }
+            }
+        }
+    }
+}
+
 /// Ranged COG / GeoTIFF pixel table reader over `s3fifo.ObjectCache`:
 /// - Fetches ONLY tiles intersecting `bbox_filter` in a single `cache.read_ranges_batch` call!
 /// - Returns a `(x, y, band, value, tile_x, tile_y, geometry)` `FeatureTable` with Point WKB at pixel centers.
@@ -631,19 +668,7 @@ pub fn read_geotiff_ranged_ext(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 && sample_bytes == 1 {
-            for ly in 0..m.tile_height {
-                let row_off = ly * m.tile_width * m.bands
-                for lx in 1..m.tile_width {
-                    for b in 0..m.bands {
-                        let idx = row_off + lx * m.bands + b
-                        if idx < raw.len() && idx >= m.bands {
-                            raw[idx] = ((raw[idx].to_u16() + raw[idx - m.bands].to_u16()) & 0xFFu16).to_u8()
-                        }
-                    }
-                }
-            }
-        }
+        if m.predictor == 2u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let px_max = std.num.min(m.tile_width, m.width - px_base)
@@ -800,19 +825,7 @@ pub fn read_geotiff_window_f64(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 && sample_bytes == 1 {
-            for ly in 0..m.tile_height {
-                let row_off = ly * m.tile_width * m.bands
-                for lx in 1..m.tile_width {
-                    for b in 0..m.bands {
-                        let idx = row_off + lx * m.bands + b
-                        if idx < raw.len() && idx >= m.bands {
-                            raw[idx] = ((raw[idx].to_u16() + raw[idx - m.bands].to_u16()) & 0xFFu16).to_u8()
-                        }
-                    }
-                }
-            }
-        }
+        if m.predictor == 2u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let gx_lo = std.num.max(px_base, x0)
@@ -896,19 +909,7 @@ pub fn read_geotiff_window_multiband_f64(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 && sample_bytes == 1 {
-            for ly in 0..m.tile_height {
-                let row_off = ly * m.tile_width * m.bands
-                for lx in 1..m.tile_width {
-                    for b in 0..m.bands {
-                        let idx = row_off + lx * m.bands + b
-                        if idx < raw.len() && idx >= m.bands {
-                            raw[idx] = ((raw[idx].to_u16() + raw[idx - m.bands].to_u16()) & 0xFFu16).to_u8()
-                        }
-                    }
-                }
-            }
-        }
+        if m.predictor == 2u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let gx_lo = std.num.max(px_base, x0)
