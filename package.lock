@@ -14,9 +14,9 @@ Lock {
       name: "s3fifo"
       url: "https://github.com/adonm/blood-data.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.1.2"
-      commit: "d6c290f0786e7137c7df849df94fe5931b114ff0"
-      hash: "blake3:9393c42be990967424b53a9ae5e60a526d3fa85fc5691e098e9c2b2eb60bcbc5"
+      ref: "refs/heads/feat/w30-integration"
+      commit: "4dd2d1815d6301e217fa6cd6a6029ffe9be5a9d1"
+      hash: "blake3:765462760f2211a073913ddc98d82205f638d76b23c73d5147bfbdd7f9fb0494"
       path: "pkg/s3fifo"
       caps: [.Clock, .Scheduler]
     }
