@@ -1,0 +1,9 @@
+public_packages = ["geo", "geoio", "pmtiles"]
+
+layers = ["geoio", "geo"]
+
+[rules]
+new-access = "warn"
+untested-change = "warn"
+unused-variant = "warn"
+missing-suppression-reason = "warn"
