@@ -325,21 +325,8 @@ pub fn tile_id_to_zxy(id: u64) -> (u8, u32, u32) {
 // Binary Helpers (Little-Endian, Hardened LEB128 Varints, Compression)
 // ============================================================================
 
-priv fn read_u32_le(b: [u8], at: u64) -> u32 {
-    b[at].to_u32()
-        | (b[at + 1].to_u32() << 8)
-        | (b[at + 2].to_u32() << 16)
-        | (b[at + 3].to_u32() << 24)
-}
-
 priv fn read_i32_le(b: [u8], at: u64) -> i32 {
-    read_u32_le(b, at).to_i32()
-}
-
-priv fn read_u64_le(b: [u8], at: u64) -> u64 {
-    let lo = read_u32_le(b, at).to_u64()
-    let hi = read_u32_le(b, at + 4).to_u64()
-    lo | (hi << 32)
+    geo.read_u32_le(b, at).to_i32()
 }
 
 priv fn checked_add_u64(a: u64, b: u64, context: str) -> u64 fails { Error } {
@@ -347,19 +334,6 @@ priv fn checked_add_u64(a: u64, b: u64, context: str) -> u64 fails { Error } {
         fail .InvalidHeader { message: "$context overflows u64" }
     }
     a + b
-}
-
-priv fn write_varint(mut out: std.bytes.Bytes, v_in: u64) {
-    let v = v_in
-    loop {
-        let byte = (v & 0x7Fu64).to_u8()
-        v >>= 7
-        if v == 0 {
-            out.push_byte(byte)
-            break
-        }
-        out.push_byte(byte | 0x80u8)
-    }
 }
 
 priv fn read_varint(b: [u8], mut pos: u64) -> u64 fails { Error } {
@@ -438,14 +412,14 @@ pub fn parse_header(bytes: [u8]) -> Header fails { Error } {
     if ver != 3u8 {
         fail .InvalidHeader { message: "unsupported PMTiles spec version $ver (expected 3)" }
     }
-    let root_dir_offset = read_u64_le(bytes, 8)
-    let root_dir_length = read_u64_le(bytes, 16)
-    let metadata_offset = read_u64_le(bytes, 24)
-    let metadata_length = read_u64_le(bytes, 32)
-    let leaf_dirs_offset = read_u64_le(bytes, 40)
-    let leaf_dirs_length = read_u64_le(bytes, 48)
-    let tile_data_offset = read_u64_le(bytes, 56)
-    let tile_data_length = read_u64_le(bytes, 64)
+    let root_dir_offset = geo.read_u64_le(bytes, 8)
+    let root_dir_length = geo.read_u64_le(bytes, 16)
+    let metadata_offset = geo.read_u64_le(bytes, 24)
+    let metadata_length = geo.read_u64_le(bytes, 32)
+    let leaf_dirs_offset = geo.read_u64_le(bytes, 40)
+    let leaf_dirs_length = geo.read_u64_le(bytes, 48)
+    let tile_data_offset = geo.read_u64_le(bytes, 56)
+    let tile_data_length = geo.read_u64_le(bytes, 64)
 
     let _ = checked_add_u64(root_dir_offset, root_dir_length, "root directory range")?
     let _ = checked_add_u64(metadata_offset, metadata_length, "metadata range")?
@@ -462,9 +436,9 @@ pub fn parse_header(bytes: [u8]) -> Header fails { Error } {
         leaf_dirs_length
         tile_data_offset
         tile_data_length
-        addressed_tiles_count: read_u64_le(bytes, 72)
-        tile_entries_count: read_u64_le(bytes, 80)
-        tile_contents_count: read_u64_le(bytes, 88)
+        addressed_tiles_count: geo.read_u64_le(bytes, 72)
+        tile_entries_count: geo.read_u64_le(bytes, 80)
+        tile_contents_count: geo.read_u64_le(bytes, 88)
         clustered: bytes[96] == 1u8
         internal_compression: bytes[97]
         tile_compression: bytes[98]
@@ -586,20 +560,20 @@ pub fn decode_directory(bytes: [u8]) -> Vec<DirEntry> fails { Error } {
 /// Encode sorted `DirEntry` rows into the exact PMTiles v3 columnar varint directory format.
 pub fn encode_directory(entries: [DirEntry]) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
-    write_varint(mut out, entries.len())
+    geo.write_varint(mut out, entries.len())
     let last_id: u64 = 0u64
     for e in entries {
         if e.tile_id < last_id {
             fail .InvalidDirectory { message: "directory entries must be sorted by ascending tile_id" }
         }
-        write_varint(mut out, e.tile_id - last_id)
+        geo.write_varint(mut out, e.tile_id - last_id)
         last_id = e.tile_id
     }
     for e in entries {
-        write_varint(mut out, e.run_length.to_u64())
+        geo.write_varint(mut out, e.run_length.to_u64())
     }
     for e in entries {
-        write_varint(mut out, e.length.to_u64())
+        geo.write_varint(mut out, e.length.to_u64())
     }
     for i in 0..entries.len() {
         let cur_off = entries[i].offset
@@ -611,12 +585,12 @@ pub fn encode_directory(entries: [DirEntry]) -> Vec<u8> fails { Error } {
             false
         }
         if contiguous {
-            write_varint(mut out, 0u64)
+            geo.write_varint(mut out, 0u64)
         } else {
             if cur_off == std.u64.MAX {
                 fail .InvalidDirectory { message: "directory offset u64::MAX cannot be encoded" }
             }
-            write_varint(mut out, cur_off + 1u64)
+            geo.write_varint(mut out, cur_off + 1u64)
         }
     }
     std.bytes.Bytes.into_vec(move out)

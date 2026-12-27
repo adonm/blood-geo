@@ -102,26 +102,13 @@ pub fn st_as_mvt_geom(
 
 // --- Pure-Blood Protobuf Wire Encoder for MVT v2.1 (`vector_tile.proto`) ---
 
-priv fn pb_write_varint(mut out: std.bytes.Bytes, v_in: u64) {
-    let v = v_in
-    loop {
-        let b = (v & 0x7Fu64).to_u8()
-        v >>= 7
-        if v == 0 {
-            out.push_byte(b)
-            break
-        }
-        out.push_byte(b | 0x80u8)
-    }
-}
-
 priv fn pb_write_tag(mut out: std.bytes.Bytes, field_num: u64, wire_type: u64) {
-    pb_write_varint(mut out, (field_num << 3) | wire_type)
+    write_varint(mut out, (field_num << 3) | wire_type)
 }
 
 priv fn pb_write_bytes_field(mut out: std.bytes.Bytes, field_num: u64, data: [u8]) {
     pb_write_tag(mut out, field_num, 2)
-    pb_write_varint(mut out, data.len())
+    write_varint(mut out, data.len())
     out.push_bytes(data)
 }
 
@@ -290,17 +277,17 @@ priv fn encode_mvt_value(v: MvtValue) -> Vec<u8> {
         .Uint64(x) => {
             // uint_value = 5 (varint)
             pb_write_tag(mut out, 5, 0)
-            pb_write_varint(mut out, x)
+            write_varint(mut out, x)
         }
         .Int64(x) => {
             // sint_value = 6 (zigzag varint)
             pb_write_tag(mut out, 6, 0)
-            pb_write_varint(mut out, mvt_zigzag_i64(x))
+            write_varint(mut out, mvt_zigzag_i64(x))
         }
         .Bool(b) => {
             // bool_value = 7
             pb_write_tag(mut out, 7, 0)
-            pb_write_varint(mut out, if b { 1 } else { 0 })
+            write_varint(mut out, if b { 1 } else { 0 })
         }
         .Null => {}
     }
@@ -321,7 +308,7 @@ pub fn encode_mvt_layer(layer_name: str, extent: u32, features: [MvtFeature]) ->
         let fb = std.bytes.Bytes.new()
         if feat.id is .Some(fid) {
             pb_write_tag(mut fb, 1, 0) // Feature.id = 1
-            pb_write_varint(mut fb, fid)
+            write_varint(mut fb, fid)
         }
         // Feature.tags = 2 (packed repeated uint32)
         if !feat.props.is_empty() {
@@ -347,17 +334,17 @@ pub fn encode_mvt_layer(layer_name: str, extent: u32, features: [MvtFeature]) ->
                         idx
                     }
                 }
-                pb_write_varint(mut tbuf, ki)
-                pb_write_varint(mut tbuf, vi)
+                write_varint(mut tbuf, ki)
+                write_varint(mut tbuf, vi)
             }
             if !tbuf.is_empty() { pb_write_bytes_field(mut fb, 2, tbuf.view_of()) }
         }
         // Feature.type = 3
         pb_write_tag(mut fb, 3, 0)
-        pb_write_varint(mut fb, gtype)
+        write_varint(mut fb, gtype)
         // Feature.geometry = 4 (packed repeated uint32)
         let gbuf = std.bytes.Bytes.with_capacity(cmds.len() * 2)
-        for c in cmds { pb_write_varint(mut gbuf, c.to_u64()) }
+        for c in cmds { write_varint(mut gbuf, c.to_u64()) }
         pb_write_bytes_field(mut fb, 4, gbuf.view_of())
         encoded_feats.push(std.bytes.Bytes.into_vec(move fb))
     }
@@ -365,7 +352,7 @@ pub fn encode_mvt_layer(layer_name: str, extent: u32, features: [MvtFeature]) ->
     let layer = std.bytes.Bytes.new()
     // Layer.version = 15 (uint32 = 2)
     pb_write_tag(mut layer, 15, 0)
-    pb_write_varint(mut layer, 2)
+    write_varint(mut layer, 2)
     // Layer.name = 1 (string)
     pb_write_bytes_field(mut layer, 1, std.bytes.of_str(layer_name).view_of())
     // Layer.features = 2 (repeated Feature)
@@ -376,7 +363,7 @@ pub fn encode_mvt_layer(layer_name: str, extent: u32, features: [MvtFeature]) ->
     for vb in vals { pb_write_bytes_field(mut layer, 4, vb.view_of()) }
     // Layer.extent = 5 (uint32)
     pb_write_tag(mut layer, 5, 0)
-    pb_write_varint(mut layer, extent.to_u64())
+    write_varint(mut layer, extent.to_u64())
 
     // Tile.layers = 3 (repeated Layer)
     let tile = std.bytes.Bytes.with_capacity(layer.len() + 8)

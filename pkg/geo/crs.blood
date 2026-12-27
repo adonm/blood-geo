@@ -182,6 +182,7 @@ pub struct LaeaCustom {
 @derive(Eq, Show)
 pub enum CrsKind {
     Wgs84 // EPSG:4326 / OGC:CRS84 / EPSG:4269
+    Etrs89 // EPSG:4258 (ETRS89 geographic, GRS80)
     WebMercator // EPSG:3857 / EPSG:900913
     UtmNorth { zone: u8 } // EPSG:32601..=32660
     UtmSouth { zone: u8 } // EPSG:32701..=32760
@@ -275,6 +276,86 @@ priv fn preset_epsg_27700() -> TmCustom {
         datum_shift: DatumShift.osgb36()
         unit_to_m: 1.0
         epsg: 27700u32
+    }
+}
+
+priv fn preset_epsg_26910() -> TmCustom {
+    // NAD83 / UTM zone 10N (GRS80)
+    TmCustom {
+        lat0: 0.0
+        lon0: -123.0
+        k0: 0.9996
+        x0: 500_000.0
+        y0: 0.0
+        a: GRS80_A
+        inv_f: GRS80_INV_F
+        datum_shift: DatumShift.none()
+        unit_to_m: 1.0
+        epsg: 26910u32
+    }
+}
+
+priv fn preset_epsg_25832() -> TmCustom {
+    // ETRS89 / UTM zone 32N (GRS80)
+    TmCustom {
+        lat0: 0.0
+        lon0: 9.0
+        k0: 0.9996
+        x0: 500_000.0
+        y0: 0.0
+        a: GRS80_A
+        inv_f: GRS80_INV_F
+        datum_shift: DatumShift.none()
+        unit_to_m: 1.0
+        epsg: 25832u32
+    }
+}
+
+priv fn preset_epsg_7856() -> TmCustom {
+    // GDA2020 / MGA zone 56 (GRS80, southern hemisphere)
+    TmCustom {
+        lat0: 0.0
+        lon0: 153.0
+        k0: 0.9996
+        x0: 500_000.0
+        y0: 10_000_000.0
+        a: GRS80_A
+        inv_f: GRS80_INV_F
+        datum_shift: DatumShift.none()
+        unit_to_m: 1.0
+        epsg: 7856u32
+    }
+}
+
+priv fn preset_epsg_2193() -> TmCustom {
+    // NZGD2000 / New Zealand Transverse Mercator 2000 (GRS80)
+    TmCustom {
+        lat0: 0.0
+        lon0: 173.0
+        k0: 0.9996
+        x0: 1_600_000.0
+        y0: 10_000_000.0
+        a: GRS80_A
+        inv_f: GRS80_INV_F
+        datum_shift: DatumShift.none()
+        unit_to_m: 1.0
+        epsg: 2193u32
+    }
+}
+
+priv fn preset_epsg_26711() -> TmCustom {
+    // NAD27 / UTM zone 11N (Clarke 1866 + NAD27 CONUS 3-parameter Helmert)
+    TmCustom {
+        lat0: 0.0
+        lon0: -117.0
+        k0: 0.9996
+        x0: 500_000.0
+        y0: 0.0
+        a: CLARKE1866_A
+        inv_f: CLARKE1866_INV_F
+        datum_shift: DatumShift.nad27()
+        unit_to_m: 1.0
+        epsg: 26711u32
     }
 }
 
@@ -651,6 +732,9 @@ pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
     {
         return .Wgs84
     }
+    if u == "EPSG:4258" || u == "4258" {
+        return .Etrs89
+    }
     if u == "EPSG:3857" || u == "3857" || u == "EPSG:900913" || u == "WEB_MERCATOR" {
         return .WebMercator
     }
@@ -675,6 +759,11 @@ pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
         }
         if code == 2154 { return .Lcc2Sp(preset_epsg_2154()) }
         if code == 3978 { return .Lcc2Sp(preset_epsg_3978()) }
+        if code == 26910 { return .TmCustom(preset_epsg_26910()) }
+        if code == 25832 { return .TmCustom(preset_epsg_25832()) }
+        if code == 7856 { return .TmCustom(preset_epsg_7856()) }
+        if code == 2193 { return .TmCustom(preset_epsg_2193()) }
+        if code == 26711 { return .TmCustom(preset_epsg_26711()) }
         if code == 32148 { return .Lcc2Sp(preset_epsg_32148()) }
         if code == 2263 { return .Lcc2Sp(preset_epsg_2263()) }
         if code == 27700 { return .TmCustom(preset_epsg_27700()) }
@@ -690,6 +779,7 @@ pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
 pub fn CrsKind.epsg_code(c: CrsKind) -> u32 {
     match c {
         .Wgs84 => 4326u32
+        .Etrs89 => 4258u32
         .WebMercator => 3857u32
         .UtmNorth { zone } => 32600u32 + zone.to_u32()
         .UtmSouth { zone } => 32700u32 + zone.to_u32()
@@ -710,6 +800,9 @@ pub fn crs_to_projjson(crs_str: str) -> Option<str> {
     let .Some(c) = (try CrsKind.parse(crs_str)).ok() else { return .None }
     match c {
         .Wgs84 => .None // GeoParquet 1.1 default is OGC:CRS84 (WGS84 lon/lat)
+        .Etrs89 => .Some(
+            r#"{"type":"GeographicCRS","name":"ETRS89","datum":{"type":"GeodeticReferenceFrame","name":"European Terrestrial Reference System 1989","ellipsoid":{"name":"GRS 1980","semi_major_axis":6378137,"inverse_flattening":298.257222101}},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Geodetic latitude","abbreviation":"Lat","direction":"north","unit":"degree"},{"name":"Geodetic longitude","abbreviation":"Lon","direction":"east","unit":"degree"}]},"id":{"authority":"EPSG","code":4258}}"#,
+        )
         .WebMercator => .Some(
             r#"{"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","id":{"authority":"EPSG","code":3857}}"#,
         )
@@ -733,6 +826,11 @@ pub fn crs_to_projjson(crs_str: str) -> Option<str> {
             let name = match code {
                 2154u32 => "RGF93 / Lambert-93"
                 3978u32 => "NAD83 / Canada Atlas Lambert"
+                26910u32 => "NAD83 / UTM zone 10N"
+                25832u32 => "ETRS89 / UTM zone 32N"
+                7856u32 => "GDA2020 / MGA zone 56"
+                2193u32 => "NZGD2000 / New Zealand Transverse Mercator 2000"
+                26711u32 => "NAD27 / UTM zone 11N"
                 32148u32 => "NAD83 / Washington North"
                 2263u32 => "NAD83 / New York Long Island (ftUS)"
                 27700u32 => "OSGB36 / British National Grid"
@@ -890,9 +988,27 @@ priv fn meridian_arc_ellps(phi: f64, a: f64, e2: f64) -> f64 {
     )
 }
 
-priv fn geodetic_to_tm(
-    lon: f64,
-    lat: f64,
+priv struct TmPrep {
+    lat0: f64 = 0.0
+    lon0: f64 = 0.0
+    k0: f64 = 1.0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    a: f64 = 6_378_137.0
+    inv_f: f64 = 298.257223563
+    unit_to_m: f64 = 1.0
+    datum_shift: DatumShift = DatumShift { dx: 0.0, dy: 0.0, dz: 0.0, rx: 0.0, ry: 0.0, rz: 0.0, ds: 0.0 }
+    e2: f64 = 0.0
+    ep2: f64 = 0.0
+    m0: f64 = 0.0
+    e1: f64 = 0.0
+    e1_2: f64 = 0.0
+    e1_3: f64 = 0.0
+    e1_4: f64 = 0.0
+    mu_denom: f64 = 1.0
+}
+
+priv fn make_tm_prep(
     lat0: f64,
     lon0: f64,
     k0: f64,
@@ -901,21 +1017,51 @@ priv fn geodetic_to_tm(
     a: f64,
     inv_f: f64,
     unit_to_m: f64,
-) -> (f64, f64) {
+    shift: DatumShift,
+) -> TmPrep {
     let e2 = ellps_e2(inv_f)
     let ep2 = e2 / (1.0 - e2)
+    let m0 = meridian_arc_ellps(deg_to_rad(lat0), a, e2)
+    let e4 = e2 * e2
+    let e6 = e4 * e2
+    let sqrt1 = std.f64.sqrt(1.0 - e2)
+    let e1 = (1.0 - sqrt1) / (1.0 + sqrt1)
+    let e1_2 = e1 * e1
+    let e1_3 = e1_2 * e1
+    let e1_4 = e1_2 * e1_2
+    let mu_denom = a * (1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0)
+    TmPrep {
+        lat0
+        lon0
+        k0
+        x0
+        y0
+        a
+        inv_f
+        unit_to_m
+        datum_shift: shift
+        e2
+        ep2
+        m0
+        e1
+        e1_2
+        e1_3
+        e1_4
+        mu_denom
+    }
+}
+
+priv fn geodetic_to_tm(lon: f64, lat: f64, c: TmPrep) -> (f64, f64) {
     let phi = deg_to_rad(lat)
-    let phi0 = deg_to_rad(lat0)
-    let lam = deg_to_rad(lon - lon0)
+    let lam = deg_to_rad(lon - c.lon0)
     let sin_p = std.f64.sin(phi)
     let cos_p = std.f64.cos(phi)
     let tan_p = std.f64.tan(phi)
-    let n = a / std.f64.sqrt(1.0 - e2 * sin_p * sin_p)
+    let n = c.a / std.f64.sqrt(1.0 - c.e2 * sin_p * sin_p)
     let t = tan_p * tan_p
-    let c = ep2 * cos_p * cos_p
+    let cc = c.ep2 * cos_p * cos_p
     let aa = cos_p * lam
-    let m = meridian_arc_ellps(phi, a, e2)
-    let m0 = meridian_arc_ellps(phi0, a, e2)
+    let m = meridian_arc_ellps(phi, c.a, c.e2)
 
     let a2 = aa * aa
     let a3 = a2 * aa
@@ -923,63 +1069,42 @@ priv fn geodetic_to_tm(
     let a5 = a4 * aa
     let a6 = a4 * a2
 
-    let easting = x0 + k0 * n * (
+    let easting = c.x0 + c.k0 * n * (
         aa
-            + (1.0 - t + c) * a3 / 6.0
-            + (5.0 - 18.0 * t + t * t + 72.0 * c - 58.0 * ep2) * a5 / 120.0
+            + (1.0 - t + cc) * a3 / 6.0
+            + (5.0 - 18.0 * t + t * t + 72.0 * cc - 58.0 * c.ep2) * a5 / 120.0
     )
-    let northing = y0 + k0 * (
-        (m - m0)
+    let northing = c.y0 + c.k0 * (
+        (m - c.m0)
             + n * tan_p * (
                 a2 / 2.0
-                    + (5.0 - t + 9.0 * c + 4.0 * c * c) * a4 / 24.0
-                    + (61.0 - 58.0 * t + t * t + 600.0 * c - 330.0 * ep2) * a6 / 720.0
+                    + (5.0 - t + 9.0 * cc + 4.0 * cc * cc) * a4 / 24.0
+                    + (61.0 - 58.0 * t + t * t + 600.0 * cc - 330.0 * c.ep2) * a6 / 720.0
             )
     )
-    (easting / unit_to_m, northing / unit_to_m)
+    (easting / c.unit_to_m, northing / c.unit_to_m)
 }
 
-priv fn tm_to_geodetic(
-    x_in: f64,
-    y_in: f64,
-    lat0: f64,
-    lon0: f64,
-    k0: f64,
-    x0: f64,
-    y0: f64,
-    a: f64,
-    inv_f: f64,
-    unit_to_m: f64,
-) -> (f64, f64) {
-    let e2 = ellps_e2(inv_f)
-    let ep2 = e2 / (1.0 - e2)
-    let x = x_in * unit_to_m - x0
-    let y = y_in * unit_to_m - y0
-    let m0 = meridian_arc_ellps(deg_to_rad(lat0), a, e2)
+priv fn tm_to_geodetic(x_in: f64, y_in: f64, c: TmPrep) -> (f64, f64) {
+    let x = x_in * c.unit_to_m - c.x0
+    let y = y_in * c.unit_to_m - c.y0
+    let m = c.m0 + y / c.k0
+    let mu = m / c.mu_denom
 
-    let e4 = e2 * e2
-    let e6 = e4 * e2
-    let e1 = (1.0 - std.f64.sqrt(1.0 - e2)) / (1.0 + std.f64.sqrt(1.0 - e2))
-    let m = m0 + y / k0
-    let mu = m / (a * (1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0))
-
-    let e1_2 = e1 * e1
-    let e1_3 = e1_2 * e1
-    let e1_4 = e1_2 * e1_2
     let phi1 = mu
-        + (3.0 * e1 / 2.0 - 27.0 * e1_3 / 32.0) * std.f64.sin(2.0 * mu)
-        + (21.0 * e1_2 / 16.0 - 55.0 * e1_4 / 32.0) * std.f64.sin(4.0 * mu)
-        + (151.0 * e1_3 / 96.0) * std.f64.sin(6.0 * mu)
-        + (1097.0 * e1_4 / 512.0) * std.f64.sin(8.0 * mu)
+        + (3.0 * c.e1 / 2.0 - 27.0 * c.e1_3 / 32.0) * std.f64.sin(2.0 * mu)
+        + (21.0 * c.e1_2 / 16.0 - 55.0 * c.e1_4 / 32.0) * std.f64.sin(4.0 * mu)
+        + (151.0 * c.e1_3 / 96.0) * std.f64.sin(6.0 * mu)
+        + (1097.0 * c.e1_4 / 512.0) * std.f64.sin(8.0 * mu)
 
     let sin1 = std.f64.sin(phi1)
     let cos1 = std.f64.cos(phi1)
     let tan1 = std.f64.tan(phi1)
-    let n1 = a / std.f64.sqrt(1.0 - e2 * sin1 * sin1)
+    let n1 = c.a / std.f64.sqrt(1.0 - c.e2 * sin1 * sin1)
     let t1 = tan1 * tan1
-    let c1 = ep2 * cos1 * cos1
-    let r1 = a * (1.0 - e2) / std.f64.pow(1.0 - e2 * sin1 * sin1, 1.5)
-    let d = x / (n1 * k0)
+    let c1 = c.ep2 * cos1 * cos1
+    let r1 = c.a * (1.0 - c.e2) / std.f64.pow(1.0 - c.e2 * sin1 * sin1, 1.5)
+    let d = x / (n1 * c.k0)
     let d2 = d * d
     let d3 = d2 * d
     let d4 = d2 * d2
@@ -988,37 +1113,29 @@ priv fn tm_to_geodetic(
 
     let lat = phi1 - (n1 * tan1 / r1) * (
         d2 / 2.0
-            - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * ep2) * d4 / 24.0
-            + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 * t1 - 252.0 * ep2 - 3.0 * c1 * c1) * d6 / 720.0
+            - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * c.ep2) * d4 / 24.0
+            + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 * t1 - 252.0 * c.ep2 - 3.0 * c1 * c1) * d6 / 720.0
     )
-    let lon = deg_to_rad(lon0) + (
+    let lon = deg_to_rad(c.lon0) + (
         d
             - (1.0 + 2.0 * t1 + c1) * d3 / 6.0
-            + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 * c1 + 8.0 * ep2 + 24.0 * t1 * t1) * d5 / 120.0
+            + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 * c1 + 8.0 * c.ep2 + 24.0 * t1 * t1) * d5 / 120.0
     ) / cos1
     (rad_to_deg(lon), rad_to_deg(lat))
 }
 
-priv fn wgs84_to_utm(lon: f64, lat: f64, zone: u8, south: bool) -> (f64, f64) {
-    let lon0 = ((zone.to_i64() - 1) * 6 - 180 + 3).to_f64()
-    let y0 = if south { 10_000_000.0 } else { 0.0 }
-    geodetic_to_tm(lon, lat, 0.0, lon0, 0.9996, 500_000.0, y0, WGS84_A, WGS84_INV_F, 1.0)
+priv fn make_tm_prep_custom(p: TmCustom) -> TmPrep {
+    make_tm_prep(p.lat0, p.lon0, p.k0, p.x0, p.y0, p.a, p.inv_f, p.unit_to_m, p.datum_shift)
 }
 
-priv fn utm_to_wgs84(x_in: f64, y_in: f64, zone: u8, south: bool) -> (f64, f64) {
-    let lon0 = ((zone.to_i64() - 1) * 6 - 180 + 3).to_f64()
-    let y0 = if south { 10_000_000.0 } else { 0.0 }
-    tm_to_geodetic(x_in, y_in, 0.0, lon0, 0.9996, 500_000.0, y0, WGS84_A, WGS84_INV_F, 1.0)
+priv fn wgs84_to_tm_custom(lon: f64, lat: f64, c: TmPrep) -> (f64, f64) {
+    let (llon, llat) = datum_shift_geodetic(lon, lat, c.a, c.inv_f, c.datum_shift, false)
+    geodetic_to_tm(llon, llat, c)
 }
 
-priv fn wgs84_to_tm_custom(lon: f64, lat: f64, p: TmCustom) -> (f64, f64) {
-    let (llon, llat) = datum_shift_geodetic(lon, lat, p.a, p.inv_f, p.datum_shift, false)
-    geodetic_to_tm(llon, llat, p.lat0, p.lon0, p.k0, p.x0, p.y0, p.a, p.inv_f, p.unit_to_m)
-}
-
-priv fn tm_custom_to_wgs84(x: f64, y: f64, p: TmCustom) -> (f64, f64) {
-    let (llon, llat) = tm_to_geodetic(x, y, p.lat0, p.lon0, p.k0, p.x0, p.y0, p.a, p.inv_f, p.unit_to_m)
-    datum_shift_geodetic(llon, llat, p.a, p.inv_f, p.datum_shift, true)
+priv fn tm_custom_to_wgs84(x: f64, y: f64, c: TmPrep) -> (f64, f64) {
+    let (llon, llat) = tm_to_geodetic(x, y, c)
+    datum_shift_geodetic(llon, llat, c.a, c.inv_f, c.datum_shift, true)
 }
 
 // --- Conformal helpers shared by LCC 2SP and Polar Stereographic ---
@@ -1046,7 +1163,19 @@ priv fn conformal_t_to_phi(t: f64, e: f64) -> f64 {
 }
 
 // --- Lambert Conformal Conic 2SP (`EPSG:2154`, `3978`, `32148`, `2263`, `+proj=lcc`) ---
-priv fn lcc2sp_constants(p: Lcc2Sp) -> (f64, f64, f64, f64) {
+priv struct LccPrep {
+    e: f64 = 0.0
+    n: f64 = 0.0
+    big_f: f64 = 0.0
+    rho0: f64 = 0.0
+    lon0: f64 = 0.0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    a: f64 = 6_378_137.0
+    unit_to_m: f64 = 1.0
+}
+
+priv fn make_lcc_prep(p: Lcc2Sp) -> LccPrep {
     let e2 = ellps_e2(p.inv_f)
     let e = std.f64.sqrt(e2)
     let phi1 = deg_to_rad(p.lat1)
@@ -1064,110 +1193,143 @@ priv fn lcc2sp_constants(p: Lcc2Sp) -> (f64, f64, f64, f64) {
     }
     let big_f = m1 / (n * std.f64.pow(t1, n))
     let rho0 = if t0 <= 0.0 { 0.0 } else { p.a * big_f * std.f64.pow(t0, n) }
-    (e, n, big_f, rho0)
+    LccPrep {
+        e
+        n
+        big_f
+        rho0
+        lon0: p.lon0
+        x0: p.x0
+        y0: p.y0
+        a: p.a
+        unit_to_m: p.unit_to_m
+    }
 }
 
-priv fn wgs84_to_lcc2sp(lon: f64, lat: f64, p: Lcc2Sp) -> (f64, f64) {
-    let (e, n, big_f, rho0) = lcc2sp_constants(p)
-    let t = conformal_t(deg_to_rad(lat), e)
-    let rho = if t <= 0.0 { 0.0 } else { p.a * big_f * std.f64.pow(t, n) }
-    let theta = n * deg_to_rad(lon - p.lon0)
-    let x_m = p.x0 + rho * std.f64.sin(theta)
-    let y_m = p.y0 + rho0 - rho * std.f64.cos(theta)
-    (x_m / p.unit_to_m, y_m / p.unit_to_m)
+priv fn wgs84_to_lcc2sp(lon: f64, lat: f64, c: LccPrep) -> (f64, f64) {
+    let t = conformal_t(deg_to_rad(lat), c.e)
+    let rho = if t <= 0.0 { 0.0 } else { c.a * c.big_f * std.f64.pow(t, c.n) }
+    let theta = c.n * deg_to_rad(lon - c.lon0)
+    let x_m = c.x0 + rho * std.f64.sin(theta)
+    let y_m = c.y0 + c.rho0 - rho * std.f64.cos(theta)
+    (x_m / c.unit_to_m, y_m / c.unit_to_m)
 }
 
-priv fn lcc2sp_to_wgs84(x: f64, y: f64, p: Lcc2Sp) -> (f64, f64) {
-    let (e, n, big_f, rho0) = lcc2sp_constants(p)
-    let dx = x * p.unit_to_m - p.x0
-    let dy = rho0 - (y * p.unit_to_m - p.y0)
-    let sign_n = if n >= 0.0 { 1.0 } else { -1.0 }
+priv fn lcc2sp_to_wgs84(x: f64, y: f64, c: LccPrep) -> (f64, f64) {
+    let dx = x * c.unit_to_m - c.x0
+    let dy = c.rho0 - (y * c.unit_to_m - c.y0)
+    let sign_n = if c.n >= 0.0 { 1.0 } else { -1.0 }
     let rho = sign_n * std.f64.hypot(dx, dy)
     let theta = std.f64.atan2(sign_n * dx, sign_n * dy)
-    let lon = p.lon0 + rad_to_deg(theta / n)
+    let lon = c.lon0 + rad_to_deg(theta / c.n)
     if std.f64.abs(rho) < 1e-12 {
-        return (lon, if n >= 0.0 { 90.0 } else { -90.0 })
+        return (lon, if c.n >= 0.0 { 90.0 } else { -90.0 })
     }
-    let t = std.f64.pow(rho / (p.a * big_f), 1.0 / n)
-    let phi = conformal_t_to_phi(t, e)
+    let t = std.f64.pow(rho / (c.a * c.big_f), 1.0 / c.n)
+    let phi = conformal_t_to_phi(t, c.e)
     (lon, rad_to_deg(phi))
 }
 
 // --- Polar Stereographic (`EPSG:3413` North, `EPSG:3031` South, `+proj=stere`) ---
-priv fn polar_stereo_rho_factor(p: PolarStereo) -> (f64, f64) {
+@derive(Copy)
+priv struct PsPrep {
+    is_north: bool = true
+    lon0: f64 = 0.0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    e: f64 = 0.0
+    rho_factor: f64 = 0.0
+}
+
+priv fn make_ps_prep(p: PolarStereo) -> PsPrep {
     let e2 = ellps_e2(p.inv_f)
     let e = std.f64.sqrt(e2)
     let phi_c = std.f64.abs(deg_to_rad(p.lat_ts))
-    let factor = if std.f64.abs(phi_c - std.f64.HALF_PI) < 1e-10 {
+    let rho_factor = if std.f64.abs(phi_c - std.f64.HALF_PI) < 1e-10 {
         2.0 * p.a / std.f64.sqrt(std.f64.pow(1.0 + e, 1.0 + e) * std.f64.pow(1.0 - e, 1.0 - e))
     } else {
         let mc = conformal_m(phi_c, e2)
         let tc = conformal_t(phi_c, e)
         p.a * mc / tc
     }
-    (e, factor)
+    PsPrep { is_north: p.is_north, lon0: p.lon0, x0: p.x0, y0: p.y0, e, rho_factor }
 }
 
-priv fn wgs84_to_polar_stereo(lon: f64, lat: f64, p: PolarStereo) -> (f64, f64) {
-    let (e, rho_factor) = polar_stereo_rho_factor(p)
-    let sign = if p.is_north { 1.0 } else { -1.0 }
+priv fn wgs84_to_polar_stereo(lon: f64, lat: f64, c: PsPrep) -> (f64, f64) {
+    let sign = if c.is_north { 1.0 } else { -1.0 }
     let phi_s = std.f64.clamp(sign * deg_to_rad(lat), -std.f64.HALF_PI + 1e-10, std.f64.HALF_PI)
-    let t = conformal_t(phi_s, e)
-    let rho = rho_factor * t
-    let dlam = deg_to_rad(lon - p.lon0)
-    let x = p.x0 + rho * std.f64.sin(dlam)
-    let y = if p.is_north { p.y0 - rho * std.f64.cos(dlam) } else { p.y0 + rho * std.f64.cos(dlam) }
+    let t = conformal_t(phi_s, c.e)
+    let rho = c.rho_factor * t
+    let dlam = deg_to_rad(lon - c.lon0)
+    let x = c.x0 + rho * std.f64.sin(dlam)
+    let y = if c.is_north { c.y0 - rho * std.f64.cos(dlam) } else { c.y0 + rho * std.f64.cos(dlam) }
     (x, y)
 }
 
-priv fn polar_stereo_to_wgs84(x: f64, y: f64, p: PolarStereo) -> (f64, f64) {
-    let (e, rho_factor) = polar_stereo_rho_factor(p)
-    let dx = x - p.x0
-    let dy = y - p.y0
+priv fn polar_stereo_to_wgs84(x: f64, y: f64, c: PsPrep) -> (f64, f64) {
+    let dx = x - c.x0
+    let dy = y - c.y0
     let rho = std.f64.hypot(dx, dy)
     if rho < 1e-12 {
-        return (p.lon0, if p.is_north { 90.0 } else { -90.0 })
+        return (c.lon0, if c.is_north { 90.0 } else { -90.0 })
     }
-    let t = rho / rho_factor
-    let dlam = if p.is_north { std.f64.atan2(dx, -dy) } else { std.f64.atan2(dx, dy) }
-    let lon = p.lon0 + rad_to_deg(dlam)
+    let t = rho / c.rho_factor
+    let dlam = if c.is_north { std.f64.atan2(dx, -dy) } else { std.f64.atan2(dx, dy) }
+    let lon = c.lon0 + rad_to_deg(dlam)
     while lon > 180.0 { lon -= 360.0 }
     while lon < -180.0 { lon += 360.0 }
-    let phi_s = conformal_t_to_phi(t, e)
-    let lat = if p.is_north { rad_to_deg(phi_s) } else { -rad_to_deg(phi_s) }
+    let phi_s = conformal_t_to_phi(t, c.e)
+    let lat = if c.is_north { rad_to_deg(phi_s) } else { -rad_to_deg(phi_s) }
     (lon, lat)
 }
 
 // --- Equidistant Cylindrical / Plate Carrée (`EPSG:4087`, `+proj=eqc`) ---
-priv fn wgs84_to_eqc(lon: f64, lat: f64, p: Eqc) -> (f64, f64) {
-    let cos_ts = std.f64.cos(deg_to_rad(p.lat_ts))
-    let x = p.x0 + p.a * deg_to_rad(lon - p.lon0) * cos_ts
-    let y = p.y0 + p.a * deg_to_rad(lat - p.lat0)
+@derive(Copy)
+priv struct EqcPrep {
+    lat0: f64 = 0.0
+    lon0: f64 = 0.0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    a: f64 = 6_378_137.0
+    cos_ts: f64 = 1.0
+}
+
+priv fn make_eqc_prep(p: Eqc) -> EqcPrep {
+    EqcPrep {
+        lat0: p.lat0
+        lon0: p.lon0
+        x0: p.x0
+        y0: p.y0
+        a: p.a
+        cos_ts: std.f64.cos(deg_to_rad(p.lat_ts))
+    }
+}
+
+priv fn wgs84_to_eqc(lon: f64, lat: f64, c: EqcPrep) -> (f64, f64) {
+    let x = c.x0 + c.a * deg_to_rad(lon - c.lon0) * c.cos_ts
+    let y = c.y0 + c.a * deg_to_rad(lat - c.lat0)
     (x, y)
 }
 
-priv fn eqc_to_wgs84(x: f64, y: f64, p: Eqc) -> (f64, f64) {
-    let cos_ts = std.f64.cos(deg_to_rad(p.lat_ts))
-    let lon = p.lon0 + rad_to_deg((x - p.x0) / (p.a * cos_ts))
-    let lat = p.lat0 + rad_to_deg((y - p.y0) / p.a)
+priv fn eqc_to_wgs84(x: f64, y: f64, c: EqcPrep) -> (f64, f64) {
+    let lon = c.lon0 + rad_to_deg((x - c.x0) / (c.a * c.cos_ts))
+    let lat = c.lat0 + rad_to_deg((y - c.y0) / c.a)
     (lon, lat)
 }
 
 // --- Authalic helpers shared by Albers, LAEA, and Cylindrical Equal Area (EPSG:6933) ---
-priv fn authalic_q(phi: f64, e2: f64) -> f64 {
-    let e = std.f64.sqrt(e2)
+priv fn authalic_q_e(phi: f64, e2: f64, e: f64) -> f64 {
     let s = std.f64.sin(phi)
     (1.0 - e2) * (s / (1.0 - e2 * s * s) - (1.0 / (2.0 * e)) * std.f64.ln((1.0 - e * s) / (1.0 + e * s)))
 }
 
-priv fn authalic_q_to_phi(q: f64, e2: f64) -> f64 {
-    let qp = authalic_q(std.f64.HALF_PI, e2)
+priv fn authalic_q_to_phi(q: f64, e2: f64, e: f64, qp: f64) -> f64 {
     let phi = std.f64.asin(std.f64.clamp(q / qp, -1.0, 1.0))
     for _iter in 0..10 {
         let s = std.f64.sin(phi)
         let cos_p = std.f64.cos(phi)
         if std.f64.abs(cos_p) < 1e-12 { break }
-        let dq = q - authalic_q(phi, e2)
+        let dq = q - authalic_q_e(phi, e2, e)
         let dphi = (1.0 - e2 * s * s) * (1.0 - e2 * s * s) / (2.0 * cos_p) * (dq / (1.0 - e2))
         phi += dphi
         if std.f64.abs(dphi) < 1e-13 { break }
@@ -1176,66 +1338,86 @@ priv fn authalic_q_to_phi(q: f64, e2: f64) -> f64 {
 }
 
 // --- Cylindrical Equal Area (`EPSG:6933` NSIDC EASE-Grid 2.0 Global, `+proj=cea`) ---
-priv fn wgs84_to_cea(lon: f64, lat: f64, p: Cea) -> (f64, f64) {
+@derive(Copy)
+priv struct CeaPrep {
+    e2: f64 = 0.0
+    e: f64 = 0.0
+    k0: f64 = 1.0
+    qp: f64 = 1.0
+    lon0: f64 = 0.0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    a: f64 = 6_378_137.0
+}
+
+priv fn make_cea_prep(p: Cea) -> CeaPrep {
     let e2 = ellps_e2(p.inv_f)
+    let e = std.f64.sqrt(e2)
     let k0 = conformal_m(deg_to_rad(p.lat_ts), e2)
-    let x = p.x0 + p.a * k0 * deg_to_rad(lon - p.lon0)
-    let y = p.y0 + p.a * authalic_q(deg_to_rad(lat), e2) / (2.0 * k0)
+    let qp = authalic_q_e(std.f64.HALF_PI, e2, e)
+    CeaPrep { e2, e, k0, qp, lon0: p.lon0, x0: p.x0, y0: p.y0, a: p.a }
+}
+
+priv fn wgs84_to_cea(lon: f64, lat: f64, c: CeaPrep) -> (f64, f64) {
+    let x = c.x0 + c.a * c.k0 * deg_to_rad(lon - c.lon0)
+    let y = c.y0 + c.a * authalic_q_e(deg_to_rad(lat), c.e2, c.e) / (2.0 * c.k0)
     (x, y)
 }
 
-priv fn cea_to_wgs84(x: f64, y: f64, p: Cea) -> (f64, f64) {
-    let e2 = ellps_e2(p.inv_f)
-    let k0 = conformal_m(deg_to_rad(p.lat_ts), e2)
-    let lon = p.lon0 + rad_to_deg((x - p.x0) / (p.a * k0))
-    let qp = authalic_q(std.f64.HALF_PI, e2)
-    let q = std.f64.clamp(2.0 * (y - p.y0) * k0 / p.a, -qp, qp)
-    let phi = authalic_q_to_phi(q, e2)
+priv fn cea_to_wgs84(x: f64, y: f64, c: CeaPrep) -> (f64, f64) {
+    let lon = c.lon0 + rad_to_deg((x - c.x0) / (c.a * c.k0))
+    let q = std.f64.clamp(2.0 * (y - c.y0) * c.k0 / c.a, -c.qp, c.qp)
+    let phi = authalic_q_to_phi(q, c.e2, c.e, c.qp)
     (lon, rad_to_deg(phi))
 }
 
 // --- Albers Equal Area Conic (`EPSG:5070` + `+proj=aea`) ---
-priv fn wgs84_to_albers(lon: f64, lat: f64, p: AlbersCustom) -> (f64, f64) {
-    let e2 = ellps_e2(p.inv_f)
-    let phi1 = deg_to_rad(p.lat1)
-    let phi2 = deg_to_rad(p.lat2)
-    let phi0 = deg_to_rad(p.lat0)
-    let lam0 = deg_to_rad(p.lon0)
-    let m1 = conformal_m(phi1, e2)
-    let m2 = conformal_m(phi2, e2)
-    let q1 = authalic_q(phi1, e2)
-    let q2 = authalic_q(phi2, e2)
-    let q0 = authalic_q(phi0, e2)
-    let n = (m1 * m1 - m2 * m2) / (q2 - q1)
-    let c = m1 * m1 + n * q1
-    let rho0 = p.a * std.f64.sqrt(c - n * q0) / n
-    let q = authalic_q(deg_to_rad(lat), e2)
-    let rho = p.a * std.f64.sqrt(std.f64.max(c - n * q, 0.0)) / n
-    let theta = n * (deg_to_rad(lon) - lam0)
-    (p.x0 + rho * std.f64.sin(theta), p.y0 + rho0 - rho * std.f64.cos(theta))
+priv struct AlbersPrep {
+    e2: f64 = 0.0
+    e: f64 = 0.0
+    n: f64 = 0.0
+    c: f64 = 0.0
+    rho0: f64 = 0.0
+    lam0: f64 = 0.0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    a: f64 = 6_378_137.0
 }
 
-priv fn albers_to_wgs84(x: f64, y: f64, p: AlbersCustom) -> (f64, f64) {
+priv fn make_albers_prep(p: AlbersCustom) -> AlbersPrep {
     let e2 = ellps_e2(p.inv_f)
+    let e = std.f64.sqrt(e2)
     let phi1 = deg_to_rad(p.lat1)
     let phi2 = deg_to_rad(p.lat2)
     let phi0 = deg_to_rad(p.lat0)
     let lam0 = deg_to_rad(p.lon0)
     let m1 = conformal_m(phi1, e2)
     let m2 = conformal_m(phi2, e2)
-    let q1 = authalic_q(phi1, e2)
-    let q2 = authalic_q(phi2, e2)
-    let q0 = authalic_q(phi0, e2)
+    let q1 = authalic_q_e(phi1, e2, e)
+    let q2 = authalic_q_e(phi2, e2, e)
+    let q0 = authalic_q_e(phi0, e2, e)
     let n = (m1 * m1 - m2 * m2) / (q2 - q1)
-    let c = m1 * m1 + n * q1
-    let rho0 = p.a * std.f64.sqrt(c - n * q0) / n
-    let dx = x - p.x0
-    let dy = rho0 - (y - p.y0)
+    let cc = m1 * m1 + n * q1
+    let rho0 = p.a * std.f64.sqrt(cc - n * q0) / n
+    AlbersPrep { e2, e, n, c: cc, rho0, lam0, x0: p.x0, y0: p.y0, a: p.a }
+}
+
+priv fn wgs84_to_albers(lon: f64, lat: f64, c: AlbersPrep) -> (f64, f64) {
+    let q = authalic_q_e(deg_to_rad(lat), c.e2, c.e)
+    let rho = c.a * std.f64.sqrt(std.f64.max(c.c - c.n * q, 0.0)) / c.n
+    let theta = c.n * (deg_to_rad(lon) - c.lam0)
+    (c.x0 + rho * std.f64.sin(theta), c.y0 + c.rho0 - rho * std.f64.cos(theta))
+}
+
+priv fn albers_to_wgs84(x: f64, y: f64, c: AlbersPrep) -> (f64, f64) {
+    let dx = x - c.x0
+    let dy = c.rho0 - (y - c.y0)
     let rho = std.f64.hypot(dx, dy)
     let theta = std.f64.atan2(dx, dy)
-    let q = (c - (rho * n / p.a) * (rho * n / p.a)) / n
-    let lon = lam0 + theta / n
-    let phi = authalic_q_to_phi(q, e2)
+    let scale = rho * c.n / c.a
+    let q = (c.c - scale * scale) / c.n
+    let lon = c.lam0 + theta / c.n
+    let phi = authalic_q_to_phi(q, c.e2, c.e, authalic_q_e(std.f64.HALF_PI, c.e2, c.e))
     (rad_to_deg(lon), rad_to_deg(phi))
 }
 
@@ -1247,54 +1429,75 @@ priv fn preset_epsg_5070() -> AlbersCustom {
         lon0: -96.0
         x0: 0.0
         y0: 0.0
-        a: WGS84_A
-        inv_f: WGS84_INV_F
+        a: GRS80_A
+        inv_f: GRS80_INV_F
         epsg: 5070u32
     }
 }
 
 // --- Lambert Azimuthal Equal Area (`EPSG:3035` + `+proj=laea`) ---
-priv fn wgs84_to_laea(lon: f64, lat: f64, p: LaeaCustom) -> (f64, f64) {
+priv struct LaeaPrep {
+    e2: f64 = 0.0
+    e: f64 = 0.0
+    qp: f64 = 1.0
+    beta0: f64 = 0.0
+    rq: f64 = 0.0
+    d_coeff: f64 = 1.0
+    lat0: f64 = 0.0
+    lon0: f64 = 0.0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+}
+
+priv fn make_laea_prep(p: LaeaCustom) -> LaeaPrep {
     let e2 = ellps_e2(p.inv_f)
+    let e = std.f64.sqrt(e2)
     let phi0 = deg_to_rad(p.lat0)
-    let lam0 = deg_to_rad(p.lon0)
-    let qp = authalic_q(std.f64.HALF_PI, e2)
-    let beta0 = std.f64.asin(std.f64.clamp(authalic_q(phi0, e2) / qp, -1.0, 1.0))
+    let qp = authalic_q_e(std.f64.HALF_PI, e2, e)
+    let beta0 = std.f64.asin(std.f64.clamp(authalic_q_e(phi0, e2, e) / qp, -1.0, 1.0))
     let rq = p.a * std.f64.sqrt(qp * 0.5)
     let d_coeff = p.a * conformal_m(phi0, e2) / (rq * std.f64.cos(beta0))
-    let beta = std.f64.asin(std.f64.clamp(authalic_q(deg_to_rad(lat), e2) / qp, -1.0, 1.0))
-    let dlam = deg_to_rad(lon) - lam0
-    let denom = 1.0 + std.f64.sin(beta0) * std.f64.sin(beta) + std.f64.cos(beta0) * std.f64.cos(beta) * std.f64.cos(dlam)
-    let b = rq * std.f64.sqrt(2.0 / std.f64.max(denom, 1e-15))
-    let x = p.x0 + (b * d_coeff) * std.f64.cos(beta) * std.f64.sin(dlam)
-    let y = p.y0 + (b / d_coeff) * (std.f64.cos(beta0) * std.f64.sin(beta) - std.f64.sin(beta0) * std.f64.cos(beta) * std.f64.cos(dlam))
+    LaeaPrep {
+        e2
+        e
+        qp
+        beta0
+        rq
+        d_coeff
+        lat0: p.lat0
+        lon0: p.lon0
+        x0: p.x0
+        y0: p.y0
+    }
+}
+
+priv fn wgs84_to_laea(lon: f64, lat: f64, c: LaeaPrep) -> (f64, f64) {
+    let beta = std.f64.asin(std.f64.clamp(authalic_q_e(deg_to_rad(lat), c.e2, c.e) / c.qp, -1.0, 1.0))
+    let dlam = deg_to_rad(lon) - deg_to_rad(c.lon0)
+    let denom = 1.0 + std.f64.sin(c.beta0) * std.f64.sin(beta) + std.f64.cos(c.beta0) * std.f64.cos(beta) * std.f64.cos(dlam)
+    let b = c.rq * std.f64.sqrt(2.0 / std.f64.max(denom, 1e-15))
+    let x = c.x0 + (b * c.d_coeff) * std.f64.cos(beta) * std.f64.sin(dlam)
+    let y = c.y0 + (b / c.d_coeff) * (std.f64.cos(c.beta0) * std.f64.sin(beta) - std.f64.sin(c.beta0) * std.f64.cos(beta) * std.f64.cos(dlam))
     (x, y)
 }
 
-priv fn laea_to_wgs84(x_in: f64, y_in: f64, p: LaeaCustom) -> (f64, f64) {
-    let e2 = ellps_e2(p.inv_f)
-    let phi0 = deg_to_rad(p.lat0)
-    let lam0 = deg_to_rad(p.lon0)
-    let qp = authalic_q(std.f64.HALF_PI, e2)
-    let beta0 = std.f64.asin(std.f64.clamp(authalic_q(phi0, e2) / qp, -1.0, 1.0))
-    let rq = p.a * std.f64.sqrt(qp * 0.5)
-    let d_coeff = p.a * conformal_m(phi0, e2) / (rq * std.f64.cos(beta0))
-    let dx = (x_in - p.x0) / d_coeff
-    let dy = (y_in - p.y0) * d_coeff
+priv fn laea_to_wgs84(x_in: f64, y_in: f64, c: LaeaPrep) -> (f64, f64) {
+    let dx = (x_in - c.x0) / c.d_coeff
+    let dy = (y_in - c.y0) * c.d_coeff
     let rho = std.f64.hypot(dx, dy)
-    if rho < 1e-12 { return (p.lon0, p.lat0) }
-    let ce = 2.0 * std.f64.asin(std.f64.clamp(rho / (2.0 * rq), -1.0, 1.0))
+    if rho < 1e-12 { return (c.lon0, c.lat0) }
+    let ce = 2.0 * std.f64.asin(std.f64.clamp(rho / (2.0 * c.rq), -1.0, 1.0))
     let beta = std.f64.asin(std.f64.clamp(
-        std.f64.cos(ce) * std.f64.sin(beta0) + (dy * std.f64.sin(ce) * std.f64.cos(beta0)) / rho,
+        std.f64.cos(ce) * std.f64.sin(c.beta0) + (dy * std.f64.sin(ce) * std.f64.cos(c.beta0)) / rho,
         -1.0,
         1.0,
     ))
-    let lon = lam0 + std.f64.atan2(
+    let lon = deg_to_rad(c.lon0) + std.f64.atan2(
         dx * std.f64.sin(ce),
-        rho * std.f64.cos(beta0) * std.f64.cos(ce) - dy * std.f64.sin(beta0) * std.f64.sin(ce),
+        rho * std.f64.cos(c.beta0) * std.f64.cos(ce) - dy * std.f64.sin(c.beta0) * std.f64.sin(ce),
     )
-    let q = qp * std.f64.sin(beta)
-    let phi = authalic_q_to_phi(q, e2)
+    let q = c.qp * std.f64.sin(beta)
+    let phi = authalic_q_to_phi(q, c.e2, c.e, c.qp)
     (rad_to_deg(lon), rad_to_deg(phi))
 }
 
@@ -1304,65 +1507,161 @@ priv fn preset_epsg_3035() -> LaeaCustom {
         lon0: 10.0
         x0: 4_321_000.0
         y0: 3_210_000.0
-        a: WGS84_A
-        inv_f: WGS84_INV_F
+        a: GRS80_A
+        inv_f: GRS80_INV_F
         epsg: 3035u32
     }
+}
+
+// --- Prepared CRS: hoist projection/datum constants out of per-point transforms ---
+
+@derive(Copy, Eq, Show)
+priv enum PreparedKind {
+    Wgs84
+    Etrs89
+    WebMercator
+    UtmNorth
+    UtmSouth
+    ConusAlbers
+    LaeaEurope
+    Lcc2Sp
+    TmCustom
+    PolarStereo
+    Eqc
+    Cea
+    AlbersCustom
+    LaeaCustom
+}
+
+priv struct PreparedCrs {
+    kind: PreparedKind
+    tm: TmPrep
+    lcc: LccPrep
+    ps: PsPrep
+    eqc: EqcPrep
+    cea: CeaPrep
+    albers: AlbersPrep
+    laea: LaeaPrep
+}
+
+priv fn prepare_crs(kind: CrsKind) -> PreparedCrs {
+    let tm = TmPrep {}
+    let lcc = LccPrep {}
+    let ps = PsPrep {}
+    let eqc = EqcPrep {}
+    let cea = CeaPrep {}
+    let albers = AlbersPrep {}
+    let laea = LaeaPrep {}
+    let pkind = PreparedKind.Wgs84
+    match kind {
+        .Wgs84 => { pkind = .Wgs84 }
+        .Etrs89 => { pkind = .Etrs89 }
+        .WebMercator => { pkind = .WebMercator }
+        .UtmNorth { zone } => {
+            let lon0 = ((zone.to_i64() - 1) * 6 - 180 + 3).to_f64()
+            tm = make_tm_prep(0.0, lon0, 0.9996, 500_000.0, 0.0, WGS84_A, WGS84_INV_F, 1.0, DatumShift.none())
+            pkind = .UtmNorth
+        }
+        .UtmSouth { zone } => {
+            let lon0 = ((zone.to_i64() - 1) * 6 - 180 + 3).to_f64()
+            tm = make_tm_prep(0.0, lon0, 0.9996, 500_000.0, 10_000_000.0, WGS84_A, WGS84_INV_F, 1.0, DatumShift.none())
+            pkind = .UtmSouth
+        }
+        .ConusAlbers => {
+            albers = make_albers_prep(preset_epsg_5070())
+            pkind = .ConusAlbers
+        }
+        .LaeaEurope => {
+            laea = make_laea_prep(preset_epsg_3035())
+            pkind = .LaeaEurope
+        }
+        .Lcc2Sp(p) => {
+            lcc = make_lcc_prep(p)
+            pkind = .Lcc2Sp
+        }
+        .TmCustom(p) => {
+            tm = make_tm_prep_custom(p)
+            pkind = .TmCustom
+        }
+        .PolarStereo(p) => {
+            ps = make_ps_prep(p)
+            pkind = .PolarStereo
+        }
+        .Eqc(p) => {
+            eqc = make_eqc_prep(p)
+            pkind = .Eqc
+        }
+        .Cea(p) => {
+            cea = make_cea_prep(p)
+            pkind = .Cea
+        }
+        .AlbersCustom(p) => {
+            albers = make_albers_prep(p)
+            pkind = .AlbersCustom
+        }
+        .LaeaCustom(p) => {
+            laea = make_laea_prep(p)
+            pkind = .LaeaCustom
+        }
+    }
+    PreparedCrs { kind: pkind, tm, lcc, ps, eqc, cea, albers, laea }
+}
+
+priv fn transform_point_prepared(p: Point, src: PreparedCrs, dst: PreparedCrs) -> Point {
+    if src.kind == dst.kind { return p }
+    let src_geog = (src.kind is .Wgs84) || (src.kind is .Etrs89)
+    let dst_geog = (dst.kind is .Wgs84) || (dst.kind is .Etrs89)
+    if src_geog && dst_geog { return p }
+    let (wlon, wlat): (f64, f64) = match src.kind {
+        .Wgs84 | .Etrs89 => (p.x, p.y)
+        .WebMercator => from_3857_to_wgs84(p.x, p.y)
+        .UtmNorth | .UtmSouth => tm_to_geodetic(p.x, p.y, src.tm)
+        .ConusAlbers | .AlbersCustom => albers_to_wgs84(p.x, p.y, src.albers)
+        .LaeaEurope | .LaeaCustom => laea_to_wgs84(p.x, p.y, src.laea)
+        .Lcc2Sp => lcc2sp_to_wgs84(p.x, p.y, src.lcc)
+        .TmCustom => tm_custom_to_wgs84(p.x, p.y, src.tm)
+        .PolarStereo => polar_stereo_to_wgs84(p.x, p.y, src.ps)
+        .Eqc => eqc_to_wgs84(p.x, p.y, src.eqc)
+        .Cea => cea_to_wgs84(p.x, p.y, src.cea)
+    }
+    let (ox, oy): (f64, f64) = match dst.kind {
+        .Wgs84 | .Etrs89 => (wlon, wlat)
+        .WebMercator => wgs84_to_3857(wlon, wlat)
+        .UtmNorth | .UtmSouth => geodetic_to_tm(wlon, wlat, dst.tm)
+        .ConusAlbers | .AlbersCustom => wgs84_to_albers(wlon, wlat, dst.albers)
+        .LaeaEurope | .LaeaCustom => wgs84_to_laea(wlon, wlat, dst.laea)
+        .Lcc2Sp => wgs84_to_lcc2sp(wlon, wlat, dst.lcc)
+        .TmCustom => wgs84_to_tm_custom(wlon, wlat, dst.tm)
+        .PolarStereo => wgs84_to_polar_stereo(wlon, wlat, dst.ps)
+        .Eqc => wgs84_to_eqc(wlon, wlat, dst.eqc)
+        .Cea => wgs84_to_cea(wlon, wlat, dst.cea)
+    }
+    Point { x: ox, y: oy, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
 }
 
 /// Transform a single `Point` between two supported CRS definitions via WGS84 pivot,
 /// preserving `z`, `has_z`, `m`, and `has_m`!
 pub fn transform_point(p: Point, src: CrsKind, dst: CrsKind) -> Point {
     if src == dst { return p }
-    let (wlon, wlat): (f64, f64) = match src {
-        .Wgs84 => (p.x, p.y)
-        .WebMercator => from_3857_to_wgs84(p.x, p.y)
-        .UtmNorth { zone } => utm_to_wgs84(p.x, p.y, zone, false)
-        .UtmSouth { zone } => utm_to_wgs84(p.x, p.y, zone, true)
-        .ConusAlbers => albers_to_wgs84(p.x, p.y, preset_epsg_5070())
-        .LaeaEurope => laea_to_wgs84(p.x, p.y, preset_epsg_3035())
-        .Lcc2Sp(lcc) => lcc2sp_to_wgs84(p.x, p.y, lcc)
-        .TmCustom(tm) => tm_custom_to_wgs84(p.x, p.y, tm)
-        .PolarStereo(ps) => polar_stereo_to_wgs84(p.x, p.y, ps)
-        .Eqc(eq) => eqc_to_wgs84(p.x, p.y, eq)
-        .Cea(cea) => cea_to_wgs84(p.x, p.y, cea)
-        .AlbersCustom(al) => albers_to_wgs84(p.x, p.y, al)
-        .LaeaCustom(la) => laea_to_wgs84(p.x, p.y, la)
-    }
-    let (ox, oy): (f64, f64) = match dst {
-        .Wgs84 => (wlon, wlat)
-        .WebMercator => wgs84_to_3857(wlon, wlat)
-        .UtmNorth { zone } => wgs84_to_utm(wlon, wlat, zone, false)
-        .UtmSouth { zone } => wgs84_to_utm(wlon, wlat, zone, true)
-        .ConusAlbers => wgs84_to_albers(wlon, wlat, preset_epsg_5070())
-        .LaeaEurope => wgs84_to_laea(wlon, wlat, preset_epsg_3035())
-        .Lcc2Sp(lcc) => wgs84_to_lcc2sp(wlon, wlat, lcc)
-        .TmCustom(tm) => wgs84_to_tm_custom(wlon, wlat, tm)
-        .PolarStereo(ps) => wgs84_to_polar_stereo(wlon, wlat, ps)
-        .Eqc(eq) => wgs84_to_eqc(wlon, wlat, eq)
-        .Cea(cea) => wgs84_to_cea(wlon, wlat, cea)
-        .AlbersCustom(al) => wgs84_to_albers(wlon, wlat, al)
-        .LaeaCustom(la) => wgs84_to_laea(wlon, wlat, la)
-    }
-    Point { x: ox, y: oy, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
+    transform_point_prepared(p, prepare_crs(src), prepare_crs(dst))
 }
 
-priv fn transform_pts(pts: [Point], src: CrsKind, dst: CrsKind) -> Vec<Point> {
+priv fn transform_pts(pts: [Point], src: PreparedCrs, dst: PreparedCrs) -> Vec<Point> {
     let out: Vec<Point> = Vec.with_capacity(pts.len())
-    for p in pts { out.push(transform_point(p, src, dst)) }
+    for p in pts { out.push(transform_point_prepared(p, src, dst)) }
     out
 }
 
-priv fn transform_poly(poly: PolygonData, src: CrsKind, dst: CrsKind) -> PolygonData {
+priv fn transform_poly(poly: PolygonData, src: PreparedCrs, dst: PreparedCrs) -> PolygonData {
     let ext = transform_pts(poly.exterior.view_of(), src, dst)
     let holes: Vec<Vec<Point>> = Vec.with_capacity(poly.holes.len())
     for h in poly.holes { holes.push(transform_pts(h.view_of(), src, dst)) }
     PolygonData { exterior: move ext, holes: move holes }
 }
 
-priv fn transform_geom(g: Geometry, src: CrsKind, dst: CrsKind) -> Geometry {
+priv fn transform_geom(g: Geometry, src: PreparedCrs, dst: PreparedCrs) -> Geometry {
     match g {
-        .Point(p) => .Point(transform_point(p, src, dst))
+        .Point(p) => .Point(transform_point_prepared(p, src, dst))
         .LineString(pts) => .LineString(transform_pts(pts.view_of(), src, dst))
         .Polygon(poly) => .Polygon(transform_poly(poly, src, dst))
         .MultiPoint(pts) => .MultiPoint(transform_pts(pts.view_of(), src, dst))
@@ -1390,14 +1689,19 @@ pub fn st_transform(g: Geometry, src_crs: str, dst_crs: str) -> Geometry fails {
     let src = CrsKind.parse(src_crs)?
     let dst = CrsKind.parse(dst_crs)?
     if src == dst { return g.clone() }
-    transform_geom(g, src, dst)
+    transform_geom(g, prepare_crs(src), prepare_crs(dst))
 }
 
 priv fn is_traditional_latlon_crs(raw: str, parsed: CrsKind) -> bool {
-    if !(parsed is .Wgs84) { return false }
     let u = upper_ascii_crs(raw.trim())
-    // OGC:CRS84 is always lon/lat; EPSG:4326 / 4269 are traditionally lat/lon when always_xy = false.
-    u == "EPSG:4326" || u == "4326" || u == "EPSG:4269" || u == "4269"
+    if parsed is .Wgs84 {
+        // OGC:CRS84 is always lon/lat; EPSG:4326 / 4269 are traditionally lat/lon when always_xy = false.
+        return u == "EPSG:4326" || u == "4326" || u == "EPSG:4269" || u == "4269"
+    }
+    if parsed is .Etrs89 {
+        return u == "EPSG:4258" || u == "4258"
+    }
+    false
 }
 
 /// Reproject any `Geometry` with explicit `always_xy` axis-order control (`ST_Transform(geom, src, dst, always_xy)`).

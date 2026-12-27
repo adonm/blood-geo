@@ -1,0 +1,28 @@
+namespace geo
+
+/// Read a little-endian `u32` from `b` at byte offset `at`.
+pub fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+/// Read a little-endian `u64` from `b` at byte offset `at`.
+pub fn read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
+}
+
+/// Append an unsigned LEB128 varint to `out`.
+pub fn write_varint(mut out: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v >>= 7
+        if v == 0 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}

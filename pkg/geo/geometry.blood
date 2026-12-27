@@ -9,7 +9,8 @@ priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-priv fn format_f64_clean(x: f64) -> str {
+/// Format an `f64` cleanly without trailing noise (`nan`, `inf`, `-inf`, or canonical decimal).
+pub fn format_f64_clean(x: f64) -> str {
     if std.f64.is_nan(x) { return "nan" }
     if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
     std.text.show(x)

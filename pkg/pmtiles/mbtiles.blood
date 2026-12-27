@@ -14,12 +14,6 @@ pub linear struct MbTilesArchive {
     priv db: bsqlite.Database
 }
 
-priv fn format_f64_clean(x: f64) -> str {
-    if std.f64.is_nan(x) { return "nan" }
-    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
-    std.text.show(x)
-}
-
 priv fn finish_mbtiles_stmt(
     move st: bsqlite.Statement,
     mut db: bsqlite.Database,
@@ -38,7 +32,7 @@ priv fn owned_val_to_str(v: bsqlite.OwnedVal) -> str {
     match v {
         .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
         .Int(x) => "$x"
-        .Real(f) => format_f64_clean(f)
+        .Real(f) => geo.format_f64_clean(f)
         _ => ""
     }
 }

@@ -848,3 +848,64 @@ test "multipoint and multilinestring intersects symmetry and exact distance" {
     assert std.f64.abs(st_distance(donut, center_pt) - 2.0) < 1e-12
     assert std.f64.abs(st_distance(center_pt, donut) - 2.0) < 1e-12
 }
+
+test "extended national EPSG crs codes transform accuracy and roundtrips" {
+    // Geographic ETRS89 (GRS80, degree units) is WGS84-compatible within <1 m.
+    assert CrsKind.parse("EPSG:4258")? == .Etrs89
+    assert CrsKind.parse("4258")? == .Etrs89
+    assert CrsKind.parse("EPSG:4258")?.epsg_code() == 4258u32
+    assert crs_to_projjson("EPSG:4258") is .Some(pj4258) && pj4258.contains("4258") && pj4258.contains("ETRS89")
+    let etrs = st_transform(.Point(Point { x: 10.0, y: 52.0 }), "EPSG:4326", "EPSG:4258")?
+    if etrs is .Point(p) {
+        assert std.f64.abs(p.x - 10.0) < 1e-12 && std.f64.abs(p.y - 52.0) < 1e-12
+    } else { assert false }
+
+    // PROJ/GRS80 reference coordinates and tight roundtrips for national CRS codes.
+    let refs: [(str, f64, f64, f64, f64); 6] = [
+        ("EPSG:26910", -122.3321, 47.6062, 550_200.213, 5_272_748.592),
+        ("EPSG:25832", 13.405, 52.52, 798_812.803, 5_827_999.900),
+        ("EPSG:7856", 151.2093, -33.8688, 334_368.634, 6_250_948.345),
+        ("EPSG:2193", 174.7762, -41.2865, 1_748_735.553, 5_427_916.479),
+        ("EPSG:26711", -118.2437, 34.0522, 385_294.035, 3_768_443.730),
+        ("EPSG:3978", -75.6972, 45.4215, 1_510_614.978, -169_810.950),
+    ]
+    for r in refs {
+        let code = r.0.clone()
+        let src = st_transform(.Point(Point { x: r.1, y: r.2 }), "EPSG:4326", code)?
+        if src is .Point(p) {
+            assert std.f64.abs(p.x - r.3) < 0.1 && std.f64.abs(p.y - r.4) < 0.1
+        } else { assert false }
+        let back = st_transform(src, code, "EPSG:4326")?
+        if back is .Point(p) {
+            assert std.f64.abs(p.x - r.1) < 1e-5 && std.f64.abs(p.y - r.2) < 1e-5
+        } else { assert false }
+    }
+
+    // Same-ellipsoid GRS80/WGS84 UTM aliases agree to sub-millimetre precision.
+    let seattle = Geometry.Point(Point { x: -122.3321, y: 47.6062 })
+    let utm10_wgs = st_transform(seattle, "EPSG:4326", "EPSG:32610")?
+    let utm10_nad = st_transform(seattle, "EPSG:4326", "EPSG:26910")?
+    if utm10_wgs is .Point(a) && utm10_nad is .Point(b) {
+        assert std.f64.abs(a.x - b.x) < 1e-3 && std.f64.abs(a.y - b.y) < 1e-3
+    } else { assert false }
+    let syd = Geometry.Point(Point { x: 151.2093, y: -33.8688 })
+    let utm56s_wgs = st_transform(syd, "EPSG:4326", "EPSG:32756")?
+    let mga56 = st_transform(syd, "EPSG:4326", "EPSG:7856")?
+    if utm56s_wgs is .Point(a) && mga56 is .Point(b) {
+        assert std.f64.abs(a.x - b.x) < 1e-3 && std.f64.abs(a.y - b.y) < 1e-3
+    } else { assert false }
+
+    // NAD27 / UTM 11N uses Clarke 1866 + the CONUS -8/160/176 m Helmert shift.
+    assert CrsKind.parse("EPSG:26711")?.epsg_code() == 26711u32
+    let nat_utm = st_transform(seattle, "EPSG:4326", "EPSG:26711")?
+    if utm10_nad is .Point(a) && nat_utm is .Point(b) {
+        // Datum shift plus zone/ellipsoid difference produces a clearly distinct coordinate.
+        assert std.f64.abs(a.x - b.x) > 0.0
+    } else { assert false }
+    assert crs_to_projjson("EPSG:3978") is .Some(pj3978) && pj3978.contains("3978") && pj3978.contains("Canada Atlas Lambert")
+    assert crs_to_projjson("EPSG:2193") is .Some(pj2193) && pj2193.contains("2193")
+    assert CrsKind.parse("EPSG:2193")?.epsg_code() == 2193u32
+    assert CrsKind.parse("EPSG:25832")?.epsg_code() == 25832u32
+    assert CrsKind.parse("EPSG:7856")?.epsg_code() == 7856u32
+    assert CrsKind.parse("EPSG:26910")?.epsg_code() == 26910u32
+}
