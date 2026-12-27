@@ -14,11 +14,21 @@ Lock {
       name: "s3fifo"
       url: "https://github.com/adonm/blood-data.git"
       version: "0.1.0"
-      ref: "refs/heads/feat/w30-integration"
-      commit: "4dd2d1815d6301e217fa6cd6a6029ffe9be5a9d1"
-      hash: "blake3:765462760f2211a073913ddc98d82205f638d76b23c73d5147bfbdd7f9fb0494"
+      ref: "refs/heads/feat/w31-perf-consolidate"
+      commit: "bf02b99541ed340d9ec6c662402938a6e829d5ee"
+      hash: "blake3:0f5160946ecdaad8ffc753bc946bd0f063b6d04a42abbc5b6319a13e833fc3dc"
       path: "pkg/s3fifo"
+      deps: ["tar", "zip"]
       caps: [.Clock, .Scheduler]
+    }
+    LockedDep {
+      name: "tar"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:0793dff2a856bc2dfbad3e01cb8819d193375964300d2e648b3b76d31800b588"
+      path: "pkg/tar"
     }
     LockedDep {
       name: "verify"
@@ -38,6 +48,15 @@ Lock {
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:d58d0c2b36e1df8e3498c151b0ec8464c39fba5f8e1ee25e1fbb2860a5a1f815"
       path: "pkg/xml"
+    }
+    LockedDep {
+      name: "zip"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:951c1133ef0bbb5eb0bc53469f510a1b6b005c0ef0e2cbe7f255a96318cc5caa"
+      path: "pkg/zip"
     }
   ]
 }
