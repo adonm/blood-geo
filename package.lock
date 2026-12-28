@@ -14,8 +14,7 @@ Lock {
       name: "s3fifo"
       url: "https://github.com/adonm/blood-data.git"
       version: "0.1.0"
-      ref: "refs/heads/feat/w31-perf-consolidate"
-      commit: "bf02b99541ed340d9ec6c662402938a6e829d5ee"
+      commit: "13fe3b63dd233e90caa4c6b922978518c073645d"
       hash: "blake3:0f5160946ecdaad8ffc753bc946bd0f063b6d04a42abbc5b6319a13e833fc3dc"
       path: "pkg/s3fifo"
       deps: ["tar", "zip"]
