@@ -570,7 +570,7 @@ priv fn apply_predictor2(
                     old |= raw[prev + k].to_u64() << (k * 8)
                 }
                 let mask = if sample_bytes >= 8 { u64.MAX } else { (1u64 << (sample_bytes * 8)) - 1 }
-                let value = (cur + old) & mask
+                let value = cur.wrapping_add(old) & mask
                 for k in 0..sample_bytes {
                     raw[idx + k] = ((value >> (k * 8)) & 0xFFu64).to_u8()
                 }
@@ -668,7 +668,7 @@ pub fn read_geotiff_ranged_ext(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
+        if m.predictor == 2u16 && m.sample_format != 3u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let px_max = std.num.min(m.tile_width, m.width - px_base)
@@ -825,7 +825,7 @@ pub fn read_geotiff_window_f64(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
+        if m.predictor == 2u16 && m.sample_format != 3u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let gx_lo = std.num.max(px_base, x0)
@@ -909,7 +909,7 @@ pub fn read_geotiff_window_multiband_f64(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
+        if m.predictor == 2u16 && m.sample_format != 3u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let gx_lo = std.num.max(px_base, x0)

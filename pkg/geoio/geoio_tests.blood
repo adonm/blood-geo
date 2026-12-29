@@ -1111,3 +1111,14 @@ test "geotiff predictor 2 undoes horizontal differencing for uint16 samples" {
     assert le_u16(raw.view_of(), 4) == 1464u16
     assert le_u16(raw.view_of(), 6) == 1664u16
 }
+
+test "geotiff predictor 2 wraps 64-bit integer samples without overflow trap" {
+    // 2 uint64 pixels: [1000, u64.MAX - 35] -> [1000, 964] modulo 2^64.
+    let raw: Vec<u8> = [
+        0xE8u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xDCu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    ]
+    apply_predictor2(mut raw, 2, 1, 1, 8)
+    assert le_u64(raw.view_of(), 0) == 1000u64
+    assert le_u64(raw.view_of(), 8) == 964u64
+}
