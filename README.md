@@ -1,5 +1,7 @@
 # blood-geo
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-geo.svg)](https://bloodpkg.org/pkg/adonm/blood-geo/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) geospatial monorepo — **zero `unsafe`, zero FFI** (no GEOS, PROJ, GDAL, H3, libsqlite3, or libprotobuf), capability-typed across all 3 workspace packages (targets Blood `v0.0.25`).
 
 ## Packages
