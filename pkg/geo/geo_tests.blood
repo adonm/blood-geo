@@ -398,9 +398,9 @@ test "expanded crs lcc tm polar eqc cea helmert proj and wkt2" {
         assert std.f64.abs(pa.x - pb.x) < 1e-4 && std.f64.abs(pa.y - pb.y) < 1e-4
     } else { assert false }
 
-    assert CrsKind.parse("+proj=utm +zone=10")? == .UtmNorth { zone: 10u8 }
-    assert CrsKind.parse("+proj=utm +zone=56 +south")? == .UtmSouth { zone: 56u8 }
-    assert CrsKind.parse("+proj=merc")? == .WebMercator
+    assert CrsKind.equivalent(CrsKind.parse("+proj=utm +zone=10")?, CrsKind.parse("EPSG:32610")?)
+    assert CrsKind.equivalent(CrsKind.parse("+proj=utm +zone=56 +south")?, CrsKind.parse("EPSG:32756")?)
+    assert (try CrsKind.parse("+proj=merc")).is_ok()
     assert (try CrsKind.parse("+proj=aea +lat_1=29.5 +lat_2=45.5 +lat_0=23 +lon_0=-96")).is_ok()
     assert (try CrsKind.parse("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000")).is_ok()
     assert (try CrsKind.parse("+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45")).is_ok()
@@ -410,7 +410,7 @@ test "expanded crs lcc tm polar eqc cea helmert proj and wkt2" {
     let wkt2_2154 = r#"PROJCRS["RGF93 / Lambert-93",BASEGEOGCRS["RGF93",DATUM["RGF93",ELLIPSOID["GRS 1980",6378137,298.257222101]],ID["EPSG",4171]],CONVERSION["Lambert-93",METHOD["LCC",ID["EPSG",9802]]],CS[Cartesian,2],LENGTHUNIT["metre",1,ID["EPSG",9001]],ID["EPSG",2154]]"#
     assert CrsKind.parse(wkt2_2154)?.epsg_code() == 2154u32
 
-    let wkt1_27700 = r#"PROJCS["OSGB 1936 / British National Grid",GEOGCS["OSGB 1936",DATUM["OSGB_1936",SPHEROID["Airy 1830",6377563.396,299.3249646]],AUTHORITY["EPSG","4277"]],PROJECTION["Transverse_Mercator"],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","27700"]]"#
+    let wkt1_27700 = r#"PROJCS["OSGB 1936 / British National Grid",GEOGCS["OSGB 1936",DATUM["OSGB_1936",SPHEROID["Airy 1830",6377563.396,299.3249646]],AUTHORITY["EPSG","4277"]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",49],PARAMETER["central_meridian",-2],PARAMETER["scale_factor",0.9996012717],PARAMETER["false_easting",400000],PARAMETER["false_northing",-100000],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","27700"]]"#
     assert CrsKind.parse(wkt1_27700)?.epsg_code() == 27700u32
 
     // 8. always_xy = false flips EPSG:4326 lat/lon input
@@ -851,8 +851,8 @@ test "multipoint and multilinestring intersects symmetry and exact distance" {
 
 test "extended national EPSG crs codes transform accuracy and roundtrips" {
     // Geographic ETRS89 (GRS80, degree units) is WGS84-compatible within <1 m.
-    assert CrsKind.parse("EPSG:4258")? == .Etrs89
-    assert CrsKind.parse("4258")? == .Etrs89
+    assert CrsKind.parse("EPSG:4258")?.is_geographic()
+    assert CrsKind.parse("4258")?.epsg_code() == 4258u32
     assert CrsKind.parse("EPSG:4258")?.epsg_code() == 4258u32
     assert crs_to_projjson("EPSG:4258") is .Some(pj4258) && pj4258.contains("4258") && pj4258.contains("ETRS89")
     let etrs = st_transform(.Point(Point { x: 10.0, y: 52.0 }), "EPSG:4326", "EPSG:4258")?
@@ -866,7 +866,8 @@ test "extended national EPSG crs codes transform accuracy and roundtrips" {
         ("EPSG:25832", 13.405, 52.52, 798_812.803, 5_827_999.900),
         ("EPSG:7856", 151.2093, -33.8688, 334_368.634, 6_250_948.345),
         ("EPSG:2193", 174.7762, -41.2865, 1_748_735.553, 5_427_916.479),
-        ("EPSG:26711", -118.2437, 34.0522, 385_294.035, 3_768_443.730),
+        // EPSG:26711 uses Western CONUS datum op (dx=-8, dy=159, dz=175; 7m accuracy vs 10m CONUS mean)
+        ("EPSG:26711", -118.2437, 34.0522, 385_293.578, 3_768_445.057),
         ("EPSG:3978", -75.6972, 45.4215, 1_510_614.978, -169_810.950),
     ]
     for r in refs {
@@ -908,4 +909,54 @@ test "extended national EPSG crs codes transform accuracy and roundtrips" {
     assert CrsKind.parse("EPSG:25832")?.epsg_code() == 25832u32
     assert CrsKind.parse("EPSG:7856")?.epsg_code() == 7856u32
     assert CrsKind.parse("EPSG:26910")?.epsg_code() == 26910u32
+}
+
+test "terrio_crs superset: global EPSG/ESRI/IAU catalog, WKT/PROJJSON export, and CrsTransform" {
+    // Sweden SWEREF99 TM (EPSG:3006), Japan JGD2011 CS IX (EPSG:6677), Australia GDA94 Lambert (EPSG:3112)
+    let sthlm = Geometry.Point(Point { x: 18.0686, y: 59.3293, z: 28.0, has_z: true })
+    let sthlm_3006 = st_transform(sthlm, "EPSG:4326", "EPSG:3006")?
+    if sthlm_3006 is .Point(p) {
+        assert std.f64.abs(p.x - 674571.87) < 1.0 && std.f64.abs(p.y - 6580743.01) < 1.0
+        assert p.has_z && p.z == 28.0
+    } else { assert false }
+    let sthlm_back = st_transform(sthlm_3006, "EPSG:3006", "EPSG:4326")?
+    if sthlm_back is .Point(p) {
+        assert std.f64.abs(p.x - 18.0686) < 1e-6 && std.f64.abs(p.y - 59.3293) < 1e-6
+    } else { assert false }
+
+    let tokyo = Geometry.Point(Point { x: 139.6917, y: 35.6895 })
+    let tokyo_6677 = st_transform(tokyo, "EPSG:4326", "EPSG:6677")?
+    let tokyo_back = st_transform(tokyo_6677, "EPSG:6677", "EPSG:4326")?
+    if tokyo_back is .Point(p) {
+        assert std.f64.abs(p.x - 139.6917) < 1e-6 && std.f64.abs(p.y - 35.6895) < 1e-6
+    } else { assert false }
+
+    // ESRI & IAU catalogs via CrsKind
+    let esri = CrsKind.from_esri(102003)?
+    assert esri.name().len() > 0 && !esri.is_geographic()
+    let iau_mars = CrsKind.from_iau(49900)?
+    assert iau_mars.is_geographic()
+
+    // WKT1 / WKT2 / PROJ4 / PROJJSON round-trip export
+    let c3006 = CrsKind.from_epsg(3006u32)?
+    assert c3006.to_wkt1().contains("PROJCS")
+    assert c3006.to_wkt2().contains("PROJCRS")
+    assert c3006.to_proj4().contains("+proj=")
+    let pj = c3006.to_projjson()
+    assert pj.contains("3006")
+    let parsed_pj = CrsKind.parse(pj)?
+    assert CrsKind.equivalent(c3006, parsed_pj)
+
+    // Reusable CrsTransform + 3D point + densified transform_bbox + axis order + transform_point
+    let c4326 = CrsKind.from_epsg(4326u32)?
+    let c3857 = CrsKind.from_epsg(3857u32)?
+    assert c4326.has_north_east_axis_order() && !c3857.has_north_east_axis_order()
+    let tp = transform_point(Point { x: -122.33, y: 47.61 }, c4326, c3857)
+    assert tp.x < -13_600_000.0 && tp.y > 6_000_000.0
+    let tf = CrsTransform.from_specs("EPSG:4326", "EPSG:3857")?
+    let tp3 = tf.transform_point_3d(Point { x: -122.33, y: 47.61, z: 42.5, has_z: true })
+    assert tp3.has_z && std.f64.abs(tp3.z - 42.5) < 1e-6
+    let bb = tf.transform_bbox(BBox.new(-123.0, 47.0, -122.0, 48.0))?
+    assert bb.min_x < -13_600_000.0 && bb.max_x > -13_650_000.0
+    assert bb.min_y > 5_900_000.0 && bb.max_y > 6_050_000.0
 }

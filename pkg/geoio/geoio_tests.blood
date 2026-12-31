@@ -1200,3 +1200,134 @@ test "flatgeobuf polygon holes multipolygon parts and geometry collection confor
         assert ranged_hit.row_count() == 2
     }
 }
+
+test "terrio superset: GML, GeoCSV, LAS/LAZ, NetCDF-3, Zarr v3, STAC, and COG mosaic" {
+    // 1. Format detection
+    assert detect_format_path("scene.fgb") == .FlatGeobuf
+    assert detect_format_path("cloud.copc.laz") == .Laz
+    assert known_formats().len() >= 10
+
+    // 2. GML 3.2 & GeoCSV & GeoJSONSeq via FeatureTable <-> terrio.VectorLayer bridge
+    let fields: Vec<Field> = [
+        Field { name: "geom", ty: .Bytes },
+        Field { name: "name", ty: .Text },
+        Field { name: "pop", ty: .Int64 },
+    ]
+    let rows: Vec<FeatureRow> = [
+        FeatureRow.new([
+            FieldValue.from_geometry(geo.Geometry.Point(geo.Point { x: -122.33, y: 47.61 })),
+            .Text("Seattle"),
+            .Int64(750000),
+        ]),
+        FeatureRow.new([
+            FieldValue.from_geometry(geo.Geometry.Point(geo.Point { x: 2.35, y: 48.85 })),
+            .Text("Paris"),
+            .Int64(2100000),
+        ]),
+    ]
+    let tbl = FeatureTable.with_rows(move fields, move rows)
+
+    let gml = write_gml_bytes(tbl, "cities", .Some("EPSG:4326"))?
+    let gml_rt = read_gml_bytes(gml.view_of(), "cities")?
+    assert gml_rt.row_count() == 2
+
+    let csv = write_geocsv_bytes(tbl, "cities")?
+    let csv_rt = read_geocsv_bytes(csv.view_of(), "cities")?
+    assert csv_rt.row_count() == 2
+
+    let gjs = write_geojsonseq_bytes(tbl, "cities")?
+    assert gjs.len() > 20
+
+    // GeometryCollection rejected cleanly when bridging to 2D terrio
+    let gc = geo.Geometry.GeometryCollection([geo.Geometry.Point(geo.Point { x: 1.0, y: 2.0 })])
+    assert (try geo_to_terrio_geom(gc)).is_err()
+
+    // 3. LAS 1.2 & LAZ point cloud round-trips + 3D PointZ FeatureTable
+    let pts: Vec<terrio.LasPoint> = [
+        terrio.LasPoint { x: 500_001.25, y: 4_500_002.5, z: 123.75, intensity: 42u16, return_number: 1u8, num_returns: 1u8, classification: 2u8 },
+        terrio.LasPoint { x: 500_010.0, y: 4_500_020.0, z: 130.5, intensity: 88u16, return_number: 1u8, num_returns: 1u8, classification: 5u8 },
+    ]
+    let las_bytes = write_las_bytes(pts, .Some("EPSG:32610"))?
+    let las_hdr = parse_las_header(las_bytes.view_of())?
+    assert las_hdr.point_count == 2
+    let las_cloud = read_las_bytes(las_bytes.view_of())?
+    let las_tbl = las_to_feature_table(las_cloud)
+    assert las_tbl.row_count() == 2
+    if las_tbl.geometry_at(0, 0) is .Some(.Point(p0)) {
+        assert p0.has_z && std.f64.abs(p0.z - 123.75) < 0.01
+    } else { assert false }
+
+    let laz_bytes = write_laz_bytes(pts, .Some("EPSG:32610"))?
+    assert parse_laz_vlr(laz_bytes.view_of())?.is_some()
+    let laz_rt = read_laz_bytes(laz_bytes.view_of())?
+    assert laz_rt.points.len() == 2
+
+    // 4. NetCDF-3 round-trip
+    let nc_bytes = write_netcdf_2d_f32("temp", 2, 2, [10.0, 20.0, 30.0, 40.0], [("units", "K")])?
+    let nc = parse_netcdf_bytes(nc_bytes.view_of())?
+    let nc_vals = read_netcdf_var_f64(nc_bytes.view_of(), nc, "temp")?
+    assert nc_vals.len() == 4 && std.f64.abs(nc_vals[3] - 40.0) < 1e-4
+
+    // 5. Zarr v3 round-trip via hermetic MemFs
+    provide { std.sys.MemFs() } {
+        write_zarr_2d("/zarr_v3_demo", 3u8, 2, 2, 2, 2, "float32", "zstd", [1.5, 2.5, 3.5, 4.5])?
+        let zmeta = read_zarr_meta("/zarr_v3_demo")?
+        assert zmeta.zarr_format == 3u8
+        let (_, zvals) = read_zarr_2d("/zarr_v3_demo")?
+        assert zvals.len() == 4 && std.f64.abs(zvals[2] - 3.5) < 1e-4
+    }
+
+    // 6. STAC 1.0 Item parsing
+    let stac_json = r#"{"type":"Feature","id":"item-1","collection":"sentinel-2","bbox":[-123.0,47.0,-122.0,48.0],"properties":{"datetime":"2026-01-01T00:00:00Z","proj:epsg":32610},"assets":{"visual":{"href":"https://example.com/cog.tif","type":"image/tiff; application=geotiff; profile=cloud-optimized","title":"Visual"}}}"#
+    let stac_items = parse_stac_items(stac_json)?
+    assert stac_items.len() == 1 && stac_items[0].id == "item-1" && stac_items[0].assets.len() == 1
+
+    // 7. COG validation + BandStats + multi-raster Mosaic
+    let gt1 = terrio.GeoTransform.north_up(0.0, 4.0, 1.0, 1.0)?
+    let gt2 = terrio.GeoTransform.north_up(2.0, 4.0, 1.0, 1.0)?
+    let b1 = terrio.RasterBuffer {
+        width: 2, height: 2, band_count: 1, pixel_type: .F32,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0, is_bigtiff: false, overview_count: 0,
+        transform: gt1, crs_spec: .Some("EPSG:4326"), nodata: .None,
+        mask: .None, data: [1.0, 2.0, 3.0, 4.0],
+    }
+    let b2 = terrio.RasterBuffer {
+        width: 2, height: 2, band_count: 1, pixel_type: .F32,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0, is_bigtiff: false, overview_count: 0,
+        transform: gt2, crs_spec: .Some("EPSG:4326"), nodata: .None,
+        mask: .None, data: [5.0, 6.0, 7.0, 8.0],
+    }
+    let cog_bytes = write_geotiff_buffer_bytes(b1, terrio.GeoTiffWriteOptions.cog_deflate())?
+    let cog_rep = validate_cog_bytes(cog_bytes.view_of())?
+    assert cog_rep.is_valid
+    let stats = compute_raster_band_stats(b1, 0)?
+    assert stats.valid_count == 4 && std.f64.abs(stats.mean - 2.5) < 1e-6
+    let mos = mosaic_rasters([b1, b2], .None, .Nearest)?
+    assert mos.width == 4 && mos.height == 2
+
+    // 8. Additional terrio bridge coverage (format bytes/probe, raster read/clip/resample/overviews/warp, Zarr meta, COPC)
+    assert detect_format_bytes(cog_bytes.view_of()) == .GeoTiff
+    assert detect_format("scene.tif", cog_bytes.view_of()) == .GeoTiff
+    let rt_buf = read_geotiff_buffer_bytes(cog_bytes.view_of())?
+    assert rt_buf.width == 2 && rt_buf.height == 2
+    let tb = bbox_to_terrio_bounds(geo.BBox.new(0.0, 2.0, 2.0, 4.0))?
+    assert terrio_bounds_to_bbox(tb).max_x == 2.0
+    let clipped = clip_raster_bounds(mos, geo.BBox.new(0.0, 2.0, 2.0, 4.0))?
+    assert clipped.width == 2 && clipped.height == 2
+    let resamp = resample_raster_buffer(mos, 2, 1, .Bilinear)?
+    assert resamp.width == 2 && resamp.height == 1
+    let ovrs = build_raster_overviews(mos, [2u64], .Average)?
+    assert ovrs.len() == 1
+    let warped = warp_raster_buffer(rt_buf, "EPSG:3857", 2, 2, .Nearest)?
+    assert warped.width == 2 && warped.height == 2
+    assert parse_copc_info(laz_bytes.view_of())?.is_none()
+    let z2m = parse_zarr_v2_meta(r#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","compressor":null,"fill_value":0.0,"order":"C"}"#)?
+    assert z2m.zarr_format == 2u8
+    let z3m = parse_zarr_v3_meta(r#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default"},"codecs":[{"name":"bytes"}]}"#)?
+    assert z3m.zarr_format == 3u8
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/probe_test.tif", cog_bytes)?
+        let info = probe_dataset("/probe_test.tif")?
+        assert info.format == .GeoTiff
+    }
+}

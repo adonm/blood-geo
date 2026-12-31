@@ -1,0 +1,608 @@
+namespace geoio
+
+// ============================================================================
+// `opengeos/terrio-blood` Bridge & Superset Format Drivers
+//
+// Bridges `blood-geo`'s 3D/Z/M `geo.Geometry` & tabular `geoio.FeatureTable`
+// with `terrio` (`crates/terrio`) so `blood-geo` exposes a clean superset of:
+//   - Format detection & dataset probing (`detect_format`, `probe_dataset`)
+//   - COG validation, local raster stats/clip/resample/overviews/warp/mosaic
+//   - GML 3.2, GeoCSV, and GeoJSONSeq vector codecs
+//   - Point clouds: LAS 1.2–1.4, LAZ, and COPC octree metadata/hierarchy
+//   - Multidimensional arrays: Zarr v2/v3 and NetCDF-3
+//   - STAC 1.0/1.1 Item & ItemCollection parsing
+// ============================================================================
+
+priv fn map_terrio_err(format: str, e: terrio.TerrioError) -> Error {
+    match e {
+        .Unsupported { feature } => .Unsupported { format: format.clone(), message: feature.clone() }
+        .Io { path, message } => .Invalid { format: format.clone(), message: "$path: $message" }
+        .Format { message } => .Invalid { format: format.clone(), message: message.clone() }
+        .InvalidArgument { message } => .Invalid { format: format.clone(), message: message.clone() }
+        .Crs { message } => .Geo(.Unsupported { message: message.clone() })
+    }
+}
+
+priv fn pt_to_terrio(p: geo.Point) -> terrio.Point2 {
+    terrio.Point2 { x: p.x, y: p.y }
+}
+
+priv fn terrio_to_pt(p: terrio.Point2) -> geo.Point {
+    geo.Point { x: p.x, y: p.y }
+}
+
+priv fn pts_to_terrio(pts: [geo.Point]) -> Vec<terrio.Point2> {
+    let out: Vec<terrio.Point2> = Vec.with_capacity(pts.len())
+    for p in pts { out.push(pt_to_terrio(p)) }
+    out
+}
+
+priv fn terrio_to_pts(pts: [terrio.Point2]) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = Vec.with_capacity(pts.len())
+    for p in pts { out.push(terrio_to_pt(p)) }
+    out
+}
+
+priv fn poly_to_terrio(poly: geo.PolygonData) -> Vec<Vec<terrio.Point2>> {
+    let rings: Vec<Vec<terrio.Point2>> = Vec.with_capacity(1 + poly.holes.len())
+    rings.push(pts_to_terrio(poly.exterior.view_of()))
+    for h in poly.holes {
+        rings.push(pts_to_terrio(h.view_of()))
+    }
+    rings
+}
+
+priv fn terrio_to_poly(rings: [Vec<terrio.Point2>]) -> geo.PolygonData {
+    if rings.is_empty() {
+        return geo.PolygonData { exterior: [], holes: [] }
+    }
+    let exterior = terrio_to_pts(rings[0].view_of())
+    let holes: Vec<Vec<geo.Point>> = Vec.with_capacity(if rings.len() > 1 { rings.len() - 1 } else { 0 })
+    for i in 1u64..rings.len() {
+        holes.push(terrio_to_pts(rings[i].view_of()))
+    }
+    geo.PolygonData { exterior: move exterior, holes: move holes }
+}
+
+/// Convert a 2D `geo.Geometry` to `terrio.Geometry` (returns `.Unsupported` for `GeometryCollection`).
+pub fn geo_to_terrio_geom(g: geo.Geometry) -> terrio.Geometry fails { Error } {
+    match g {
+        .Point(p) => .Point(pt_to_terrio(p))
+        .LineString(pts) => .LineString(pts_to_terrio(pts.view_of()))
+        .Polygon(poly) => .Polygon(poly_to_terrio(poly))
+        .MultiPoint(pts) => .MultiPoint(pts_to_terrio(pts.view_of()))
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<terrio.Point2>> = Vec.with_capacity(lines.len())
+            for l in lines { out.push(pts_to_terrio(l.view_of())) }
+            .MultiLineString(move out)
+        }
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<terrio.Point2>>> = Vec.with_capacity(polys.len())
+            for p in polys { out.push(poly_to_terrio(p)) }
+            .MultiPolygon(move out)
+        }
+        .GeometryCollection(_) => fail .Unsupported {
+            format: "terrio"
+            message: "GeometryCollection is not supported by terrio 2D geometry model"
+        }
+    }
+}
+
+/// Convert a `terrio.Geometry` into a `geo.Geometry`.
+pub fn terrio_to_geo_geom(g: terrio.Geometry) -> geo.Geometry {
+    match g {
+        .Point(p) => .Point(terrio_to_pt(p))
+        .LineString(pts) => .LineString(terrio_to_pts(pts.view_of()))
+        .Polygon(rings) => .Polygon(terrio_to_poly(rings.view_of()))
+        .MultiPoint(pts) => .MultiPoint(terrio_to_pts(pts.view_of()))
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<geo.Point>> = Vec.with_capacity(lines.len())
+            for l in lines { out.push(terrio_to_pts(l.view_of())) }
+            .MultiLineString(move out)
+        }
+        .MultiPolygon(polys) => {
+            let out: Vec<geo.PolygonData> = Vec.with_capacity(polys.len())
+            for p in polys { out.push(terrio_to_poly(p.view_of())) }
+            .MultiPolygon(move out)
+        }
+    }
+}
+
+/// Convert `geo.BBox` to `terrio.Bounds2`.
+pub fn bbox_to_terrio_bounds(b: geo.BBox) -> terrio.Bounds2 fails { Error } {
+    terrio.Bounds2.new(b.min_x, b.min_y, b.max_x, b.max_y) catch {
+        e => fail map_terrio_err("terrio", e)
+    }
+}
+
+/// Convert `terrio.Bounds2` to `geo.BBox`.
+pub fn terrio_bounds_to_bbox(b: terrio.Bounds2) -> geo.BBox {
+    geo.BBox { min_x: b.min_x, min_y: b.min_y, max_x: b.max_x, max_y: b.max_y }
+}
+
+priv fn field_val_to_terrio(v: FieldValue) -> terrio.FieldValue {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int64(n) => .Int(n)
+        .Float64(f) => .Float(f)
+        .Text(s) => .Text(s.clone())
+        .Bytes(b) => .Text(std.enc.hex_str(b.view_of()))
+    }
+}
+
+priv fn terrio_val_to_field(v: terrio.FieldValue) -> FieldValue {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int64(n)
+        .Float(f) => .Float64(f)
+        .Text(s) => .Text(s.clone())
+    }
+}
+
+priv fn infer_terrio_field_type(cur: FieldType, v: terrio.FieldValue) -> FieldType {
+    let incoming: FieldType = match v {
+        .Null => return cur
+        .Bool(_) => .Bool
+        .Int(_) => .Int64
+        .Float(_) => .Float64
+        .Text(_) => .Text
+    }
+    if cur == .Null { return incoming }
+    if cur == incoming { return cur }
+    if (cur == .Int64 && incoming == .Float64) || (cur == .Float64 && incoming == .Int64) {
+        return .Float64
+    }
+    .Text
+}
+
+priv fn coerce_terrio_field_val(v: terrio.FieldValue, ty: FieldType) -> FieldValue {
+    if v is .Null { return .Null }
+    match ty {
+        .Float64 => match v {
+            .Int(n) => .Float64(n.to_f64())
+            .Float(f) => .Float64(f)
+            _ => .Text(terrio.FieldValue.to_text(v))
+        }
+        .Text => .Text(terrio.FieldValue.to_text(v))
+        _ => terrio_val_to_field(v)
+    }
+}
+
+/// Convert a `terrio.VectorLayer` into a tabular `geoio.FeatureTable` (with WKB `geom` column first).
+pub fn terrio_layer_to_feature_table(layer: terrio.VectorLayer) -> FeatureTable {
+    let prop_names: Vec<str> = []
+    let prop_types: Map<str, FieldType> = Map.new()
+    for feat in layer.features {
+        feat.properties.for_each { k, v =>
+            if (try prop_types.get(k)).ok() is .Some(prev) {
+                prop_types.insert(k.clone(), infer_terrio_field_type(prev, v))
+            } else {
+                prop_names.push(k.clone())
+                prop_types.insert(k.clone(), infer_terrio_field_type(.Null, v))
+            }
+        }
+    }
+    let fields: Vec<Field> = Vec.with_capacity(1 + prop_names.len())
+    fields.push(Field { name: "geom", ty: .Bytes })
+    for name in prop_names {
+        let ty = (try prop_types.get(name)).ok() ?? .Text
+        fields.push(Field { name: name.clone(), ty: if ty == .Null { .Text } else { ty } })
+    }
+    let rows: Vec<FeatureRow> = Vec.with_capacity(layer.features.len())
+    for feat in layer.features {
+        let vals: Vec<FieldValue> = Vec.with_capacity(fields.len())
+        match feat.geometry {
+            .Some(g) => vals.push(FieldValue.from_geometry(terrio_to_geo_geom(g)))
+            .None => vals.push(.Null)
+        }
+        for i in 1u64..fields.len() {
+            let f = fields[i]
+            match (try feat.properties.get(f.name)).ok() {
+                .Some(tv) => vals.push(coerce_terrio_field_val(tv, f.ty))
+                .None => vals.push(.Null)
+            }
+        }
+        rows.push(FeatureRow.new(move vals))
+    }
+    FeatureTable.with_rows(move fields, move rows)
+}
+
+/// Convert a `geoio.FeatureTable` into a `terrio.VectorLayer`.
+pub fn feature_table_to_terrio_layer(
+    table: FeatureTable,
+    layer_name: str,
+    crs_spec: Option<str> = .None,
+    geom_col_name: str = "",
+) -> terrio.VectorLayer fails { Error } {
+    let geom_idx = detect_geom_col(table, geom_col_name)
+    let features: Vec<terrio.Feature> = Vec.with_capacity(table.rows.len())
+    for ri in 0u64..table.rows.len() {
+        let row = table.rows[ri]
+        let geom_opt: Option<terrio.Geometry> = .None
+        let props: Map<str, terrio.FieldValue> = Map.new()
+        for ci in 0u64..table.fields.len() {
+            let val = row.get(ci)
+            if geom_idx is .Some(gi) && ci == gi {
+                if val.as_geometry() is .Some(g) {
+                    geom_opt = .Some(geo_to_terrio_geom(g)?)
+                }
+            } else {
+                props.insert(table.fields[ci].name.clone(), field_val_to_terrio(val))
+            }
+        }
+        features.push(terrio.Feature {
+            id: .Some(ri.to_i64() + 1)
+            geometry: move geom_opt
+            properties: move props
+        })
+    }
+    terrio.VectorLayer {
+        name: layer_name.clone()
+        crs_spec: crs_spec.clone()
+        features: move features
+    }
+}
+
+// ============================================================================
+// Format Detection & Probing (delegated to `terrio`)
+// ============================================================================
+
+/// Detect geospatial format from magic bytes.
+pub fn detect_format_bytes(buf: [u8]) -> terrio.FormatId {
+    terrio.detect_format_bytes(buf)
+}
+
+/// Detect geospatial format from path / extension.
+pub fn detect_format_path(path: str) -> terrio.FormatId {
+    terrio.detect_format_path(path)
+}
+
+/// Detect geospatial format combining magic bytes and path extension.
+pub fn detect_format(path: str, head: [u8]) -> terrio.FormatId {
+    terrio.detect_format(path, head)
+}
+
+/// Probe a local dataset on `std.sys.Fs` for format, driver kind, and summary metadata.
+pub fn probe_dataset(path: str) -> terrio.DatasetInfo needs { std.sys.Fs } fails { Error } {
+    terrio.probe_dataset(path) catch {
+        e => fail map_terrio_err("dataset", e)
+    }
+}
+
+/// List all formats recognized by `terrio`.
+pub fn known_formats() -> Vec<terrio.FormatId> {
+    terrio.known_formats()
+}
+
+// ============================================================================
+// COG Validation & Local Raster Ops (`terrio.geotiff` + `terrio.raster_ops`)
+// ============================================================================
+
+/// Validate Cloud-Optimized GeoTIFF (COG) layout invariants on raw bytes.
+pub fn validate_cog_bytes(bytes: [u8]) -> terrio.CogReport fails { Error } {
+    terrio.validate_cog_bytes(bytes) catch {
+        e => fail map_terrio_err("COG", e)
+    }
+}
+
+/// Read an entire GeoTIFF/BigTIFF/COG byte slice into a `terrio.RasterBuffer`.
+pub fn read_geotiff_buffer_bytes(bytes: [u8]) -> terrio.RasterBuffer fails { Error } {
+    terrio.read_geotiff_bytes(bytes) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Write a `terrio.RasterBuffer` to GeoTIFF/COG bytes with `terrio.GeoTiffWriteOptions`.
+pub fn write_geotiff_buffer_bytes(
+    buf: terrio.RasterBuffer,
+    opts: terrio.GeoTiffWriteOptions,
+) -> Vec<u8> fails { Error } {
+    terrio.write_geotiff_bytes(buf, opts) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Compute per-band min/max/mean/stddev/valid-count statistics on a `terrio.RasterBuffer`.
+pub fn compute_raster_band_stats(buf: terrio.RasterBuffer, band: u64) -> terrio.BandStats fails { Error } {
+    terrio.compute_band_stats(buf, band) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Clip a `terrio.RasterBuffer` to a world-coordinate `geo.BBox`.
+pub fn clip_raster_bounds(buf: terrio.RasterBuffer, bbox: geo.BBox) -> terrio.RasterBuffer fails { Error } {
+    let b = bbox_to_terrio_bounds(bbox)?
+    terrio.clip_bounds(buf, b) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Resample a `terrio.RasterBuffer` to `(new_w, new_h)` (`Nearest`, `Bilinear`, `Cubic`, `Average`).
+pub fn resample_raster_buffer(
+    buf: terrio.RasterBuffer,
+    new_w: u64,
+    new_h: u64,
+    method: terrio.Resampling,
+) -> terrio.RasterBuffer fails { Error } {
+    terrio.resample_raster(buf, new_w, new_h, method) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Build overview pyramids for a `terrio.RasterBuffer`.
+pub fn build_raster_overviews(
+    buf: terrio.RasterBuffer,
+    factors: Vec<u64>,
+    method: terrio.Resampling,
+) -> Vec<terrio.RasterBuffer> fails { Error } {
+    terrio.build_overviews(buf, factors, method) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Warp a `terrio.RasterBuffer` into `dst_crs` using `terrio_crs`.
+pub fn warp_raster_buffer(
+    buf: terrio.RasterBuffer,
+    dst_crs: str,
+    dst_w: u64,
+    dst_h: u64,
+    method: terrio.Resampling,
+) -> terrio.RasterBuffer fails { Error } {
+    terrio.warp_raster(buf, dst_crs, dst_w, dst_h, method) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Mosaic multiple `terrio.RasterBuffer`s onto a unified north-up grid (auto-warping mismatched CRSs).
+pub fn mosaic_rasters(
+    inputs: Vec<terrio.RasterBuffer>,
+    dst_crs: Option<str>,
+    method: terrio.Resampling,
+) -> terrio.RasterBuffer fails { Error } {
+    terrio.mosaic_rasters(inputs, dst_crs, method) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+// ============================================================================
+// Vector Codecs Added via `terrio` (GML 3.2, GeoCSV, GeoJSONSeq)
+// ============================================================================
+
+/// Parse a GML 3.2 XML document into a `FeatureTable`.
+pub fn read_gml_bytes(bytes: [u8], layer_name: str = "gml") -> FeatureTable fails { Error } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => fail .Invalid { format: "GML", message: "input is not valid UTF-8" }
+    }
+    let layer = terrio.parse_gml_layer(text, layer_name) catch {
+        e => fail map_terrio_err("GML", e)
+    }
+    terrio_layer_to_feature_table(layer)
+}
+
+/// Serialize a `FeatureTable` to GML 3.2 UTF-8 bytes.
+pub fn write_gml_bytes(
+    table: FeatureTable,
+    layer_name: str = "gml",
+    crs_spec: Option<str> = .None,
+    geom_col_name: str = "",
+) -> Vec<u8> fails { Error } {
+    let layer = feature_table_to_terrio_layer(table, layer_name, crs_spec, geom_col_name)?
+    let text = terrio.to_gml_layer(layer)
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { out.push(b) }
+    out
+}
+
+/// Parse a geospatial CSV (`wkt` / `geometry` or `lon`/`lat` columns) into a `FeatureTable`.
+pub fn read_geocsv_bytes(bytes: [u8], layer_name: str = "csv") -> FeatureTable fails { Error } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => fail .Invalid { format: "GeoCSV", message: "input is not valid UTF-8" }
+    }
+    let layer = terrio.parse_csv_layer(text, layer_name) catch {
+        e => fail map_terrio_err("GeoCSV", e)
+    }
+    terrio_layer_to_feature_table(layer)
+}
+
+/// Serialize a `FeatureTable` to geospatial CSV (WKT geometry column) UTF-8 bytes.
+pub fn write_geocsv_bytes(
+    table: FeatureTable,
+    layer_name: str = "csv",
+    geom_col_name: str = "",
+) -> Vec<u8> fails { Error } {
+    let layer = feature_table_to_terrio_layer(table, layer_name, .None, geom_col_name)?
+    let text = terrio.to_csv_layer(layer)
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { out.push(b) }
+    out
+}
+
+/// Serialize a `FeatureTable` to newline-delimited GeoJSONSeq (`.geojsonl`) bytes.
+pub fn write_geojsonseq_bytes(
+    table: FeatureTable,
+    layer_name: str = "layer",
+    geom_col_name: str = "",
+) -> Vec<u8> fails { Error } {
+    let layer = feature_table_to_terrio_layer(table, layer_name, .None, geom_col_name)?
+    let text = terrio.to_geojsonseq(layer)
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { out.push(b) }
+    out
+}
+
+// ============================================================================
+// Point Clouds: LAS 1.2–1.4, LAZ, and COPC (via `terrio`)
+// ============================================================================
+
+/// Parse LAS 1.2–1.4 header metadata (point count, bounds, scale/offset, VLR CRS).
+pub fn parse_las_header(bytes: [u8]) -> terrio.LasHeader fails { Error } {
+    terrio.parse_las_header(bytes) catch {
+        e => fail map_terrio_err("LAS", e)
+    }
+}
+
+/// Read an uncompressed LAS 1.2–1.4 point cloud from bytes.
+pub fn read_las_bytes(bytes: [u8]) -> terrio.LasCloud fails { Error } {
+    terrio.read_las_bytes(bytes) catch {
+        e => fail map_terrio_err("LAS", e)
+    }
+}
+
+/// Write a LAS point cloud to bytes.
+pub fn write_las_bytes(pts: Vec<terrio.LasPoint>, crs_spec: Option<str> = .None) -> Vec<u8> fails { Error } {
+    terrio.write_las_bytes(pts, crs_spec) catch {
+        e => fail map_terrio_err("LAS", e)
+    }
+}
+
+/// Convert a `terrio.LasCloud` into a tabular `geoio.FeatureTable` preserving 3D `PointZ` coordinates.
+pub fn las_to_feature_table(cloud: terrio.LasCloud) -> FeatureTable {
+    let fields: Vec<Field> = [
+        Field { name: "geom", ty: .Bytes },
+        Field { name: "intensity", ty: .Int64 },
+        Field { name: "classification", ty: .Int64 },
+        Field { name: "return_number", ty: .Int64 },
+    ]
+    let rows: Vec<FeatureRow> = Vec.with_capacity(cloud.points.len())
+    for pt in cloud.points {
+        let g = geo.Geometry.Point(geo.Point { x: pt.x, y: pt.y, z: pt.z, has_z: true })
+        rows.push(FeatureRow.new([
+            FieldValue.from_geometry(g),
+            .Int64(pt.intensity.to_i64()),
+            .Int64(pt.classification.to_i64()),
+            .Int64(pt.return_number.to_i64()),
+        ]))
+    }
+    FeatureTable.with_rows(move fields, move rows)
+}
+
+/// Read a compressed LAZ point cloud from bytes.
+pub fn read_laz_bytes(bytes: [u8]) -> terrio.LasCloud fails { Error } {
+    terrio.read_laz_bytes(bytes) catch {
+        e => fail map_terrio_err("LAZ", e)
+    }
+}
+
+/// Write a compressed LAZ point cloud to bytes.
+pub fn write_laz_bytes(
+    pts: Vec<terrio.LasPoint>,
+    crs_spec: Option<str> = .None,
+    chunk_size: u32 = 50000u32,
+) -> Vec<u8> fails { Error } {
+    terrio.write_laz_bytes(pts, crs_spec, chunk_size) catch {
+        e => fail map_terrio_err("LAZ", e)
+    }
+}
+
+/// Parse COPC octree info VLR (if present).
+pub fn parse_copc_info(bytes: [u8]) -> Option<terrio.CopcInfo> fails { Error } {
+    terrio.parse_copc_info(bytes) catch {
+        e => fail map_terrio_err("COPC", e)
+    }
+}
+
+/// Read COPC octree hierarchy entries.
+pub fn read_copc_hierarchy(bytes: [u8], info: terrio.CopcInfo) -> Vec<terrio.CopcEntry> fails { Error } {
+    terrio.read_copc_hierarchy(bytes, info) catch {
+        e => fail map_terrio_err("COPC", e)
+    }
+}
+
+/// Parse LASzip VLR 22204 (if present).
+pub fn parse_laz_vlr(bytes: [u8]) -> Option<terrio.LazVlr> fails { Error } {
+    terrio.parse_laz_vlr(bytes) catch {
+        e => fail map_terrio_err("LAZ", e)
+    }
+}
+
+// ============================================================================
+// Multidimensional Arrays: Zarr v2/v3 & NetCDF-3 (via `terrio`)
+// ============================================================================
+
+/// Parse Zarr v2 `.zarray` JSON metadata.
+pub fn parse_zarr_v2_meta(text: str) -> terrio.ZarrMeta fails { Error } {
+    terrio.parse_zarr_v2_meta(text) catch {
+        e => fail map_terrio_err("Zarr", e)
+    }
+}
+
+/// Parse Zarr v3 `zarr.json` metadata.
+pub fn parse_zarr_v3_meta(text: str) -> terrio.ZarrMeta fails { Error } {
+    terrio.parse_zarr_v3_meta(text) catch {
+        e => fail map_terrio_err("Zarr", e)
+    }
+}
+
+/// Read Zarr v2 or v3 array metadata from `dir` via `std.sys.Fs`.
+pub fn read_zarr_meta(dir: str) -> terrio.ZarrMeta needs { std.sys.Fs } fails { Error } {
+    terrio.read_zarr_meta(dir) catch {
+        e => fail map_terrio_err("Zarr", e)
+    }
+}
+
+/// Read a multi-chunk 2D Zarr v2 or v3 array from `dir` into `(meta, f64 values)`.
+pub fn read_zarr_2d(dir: str) -> (terrio.ZarrMeta, Vec<f64>) needs { std.sys.Fs } fails { Error } {
+    terrio.read_zarr_2d(dir) catch {
+        e => fail map_terrio_err("Zarr", e)
+    }
+}
+
+/// Write a multi-chunk 2D Zarr v2 or v3 array to `dir` via `std.sys.Fs`.
+pub fn write_zarr_2d(
+    dir: str,
+    version: u8,
+    rows: u64,
+    cols: u64,
+    chunk_rows: u64,
+    chunk_cols: u64,
+    dtype_str: str,
+    codec: str,
+    vals: Vec<f64>,
+) needs { std.sys.Fs } fails { Error } {
+    terrio.write_zarr_2d(dir, version, rows, cols, chunk_rows, chunk_cols, dtype_str, codec, vals) catch {
+        e => fail map_terrio_err("Zarr", e)
+    }
+}
+
+/// Parse NetCDF-3 (Classic or 64-bit Offset) header, dimensions, attributes, and variable descriptors.
+pub fn parse_netcdf_bytes(bytes: [u8]) -> terrio.NetCdfFile fails { Error } {
+    terrio.parse_netcdf_bytes(bytes) catch {
+        e => fail map_terrio_err("NetCDF", e)
+    }
+}
+
+/// Decode a numeric variable from a NetCDF-3 file as `Vec<f64>`.
+pub fn read_netcdf_var_f64(bytes: [u8], nc: terrio.NetCdfFile, var_name: str) -> Vec<f64> fails { Error } {
+    terrio.read_netcdf_var_f64(bytes, nc, var_name) catch {
+        e => fail map_terrio_err("NetCDF", e)
+    }
+}
+
+/// Write a 2D `f32` NetCDF-3 Classic file to bytes.
+pub fn write_netcdf_2d_f32(
+    var_name: str,
+    rows: u64,
+    cols: u64,
+    vals: Vec<f64>,
+    global_attrs: Vec<(str, str)> = [],
+) -> Vec<u8> fails { Error } {
+    terrio.write_netcdf_2d_f32(var_name, rows, cols, vals, global_attrs) catch {
+        e => fail map_terrio_err("NetCDF", e)
+    }
+}
+
+// ============================================================================
+// STAC 1.0 / 1.1 Metadata Parsing (via `terrio`)
+// ============================================================================
+
+/// Parse a STAC Item (`Feature`) or ItemCollection (`FeatureCollection`) JSON document.
+pub fn parse_stac_items(text: str) -> Vec<terrio.StacItem> fails { Error } {
+    terrio.parse_stac_items(text) catch {
+        e => fail map_terrio_err("STAC", e)
+    }
+}

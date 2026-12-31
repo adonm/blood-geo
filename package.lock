@@ -11,6 +11,25 @@ Lock {
       caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
+      name: "cache"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:33cbaf410f334e1c0f0d6351b72d44dbd1037444fc081b859003e2057199d2fd"
+      path: "pkg/cache"
+    }
+    LockedDep {
+      name: "parquet"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:dae5533d91723c20d776c4a696c4c8970ff8db7658c4f9dd0b38aebab5cd713f"
+      path: "pkg/parquet"
+      deps: ["snappy"]
+    }
+    LockedDep {
       name: "s3fifo"
       url: "https://github.com/adonm/blood-data.git"
       version: "0.1.0"
@@ -21,6 +40,15 @@ Lock {
       caps: [.Clock, .Scheduler]
     }
     LockedDep {
+      name: "snappy"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:3e6f7ed9d6b0bcd0eeff18764bfc64e1ea6d65cbe7a7b1d596b2774da7122275"
+      path: "pkg/snappy"
+    }
+    LockedDep {
       name: "tar"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -28,6 +56,24 @@ Lock {
       commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
       hash: "blake3:185f5ca0d65958ea15a82a1d455f2139731c87d75ad0ab2afc330c512b15ba69"
       path: "pkg/tar"
+    }
+    LockedDep {
+      name: "terrio"
+      url: "https://github.com/opengeos/terrio-blood.git"
+      version: "0.1.0"
+      commit: "221c8c62e8767cf1776a3b6d2412c6b4109d0900"
+      hash: "blake3:9da4fefabbd7ae80876815c581110dd3cd4dcf662358ec8499f65db2d038cf7b"
+      path: "crates/terrio"
+      deps: ["cache", "parquet", "snappy", "terrio_crs", "xml"]
+      caps: [.Env, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "terrio_crs"
+      url: "https://github.com/opengeos/terrio-crs-blood.git"
+      version: "0.1.0"
+      commit: "06a02ce4b4e82b21c13fe4cf91a95b651be87859"
+      hash: "blake3:f9362d2e94841e33b2cedacb837d565185d57cf456956afa5e127d4d02c43d27"
+      caps: [.Env, .Fs, .Stdio]
     }
     LockedDep {
       name: "verify"

@@ -2,32 +2,12 @@ namespace geo
 
 // ============================================================================
 // Pure-Blood Geodetic & Projected CRS Transforms (`ST_Transform`)
-// Supports WGS84 (EPSG:4326 / OGC:CRS84), Web Mercator (EPSG:3857),
-// WGS84 UTM North/South (EPSG:32601–32660, EPSG:32701–32760), NAD83 (EPSG:4269),
-// Conus Albers (EPSG:5070), LAEA Europe (EPSG:3035),
-// LCC 2SP (EPSG:2154, 3978, 32148, 2263), Custom TM (EPSG:27700 + Helmert, 2157),
-// Polar Stereographic (EPSG:3413, 3031), Equidistant Cylindrical (EPSG:4087),
-// EASE-Grid 2.0 Cylindrical Equal Area (EPSG:6933),
-// 7-parameter Helmert Bursa-Wolf datum shifts, PROJ strings, and WKT1/WKT2!
+// Backed by `opengeos/terrio-crs-blood` (`terrio_crs`):
+//   - 41+ PROJ map projections, 13,922+ embedded EPSG / ESRI / IAU 2015 CRSs
+//   - Full WKT1, WKT2:2019, PROJJSON v0.7, PROJ4, and GeoTIFF GeoKeys support
+//   - Multi-op 7-parameter / 14-parameter Helmert datum pipelines & 3D/4D epochs
+//   - Preserves `geo.Point` Z elevation and M measure across 2D & 3D transforms
 // ============================================================================
-
-priv const WGS84_A: f64 = 6_378_137.0
-priv const WGS84_INV_F: f64 = 298.257223563
-priv const WGS84_F: f64 = 1.0 / WGS84_INV_F
-priv const WGS84_E2: f64 = 2.0 * WGS84_F - WGS84_F * WGS84_F
-priv const WGS84_EP2: f64 = WGS84_E2 / (1.0 - WGS84_E2)
-
-priv const GRS80_A: f64 = 6_378_137.0
-priv const GRS80_INV_F: f64 = 298.257222101
-
-priv const AIRY1830_A: f64 = 6_377_563.396
-priv const AIRY1830_INV_F: f64 = 299.3249646
-
-priv const CLARKE1866_A: f64 = 6_378_206.4
-priv const CLARKE1866_INV_F: f64 = 294.9786982138982
-
-priv const US_SURVEY_FOOT_M: f64 = 1200.0 / 3937.0
-priv const INTL_FOOT_M: f64 = 0.3048
 
 /// 7-parameter Helmert / Bursa-Wolf datum transform (local datum -> WGS84,
 /// Position Vector / EPSG:9606 / PROJ `+towgs84` convention).
@@ -78,1642 +58,384 @@ pub fn DatumShift.is_zero(s: DatumShift) -> bool {
         && s.rx == 0.0 && s.ry == 0.0 && s.rz == 0.0 && s.ds == 0.0
 }
 
-/// Lambert Conformal Conic 2-Standard-Parallel projection parameters (`EPSG:9802`).
-@derive(Eq, Show)
-pub struct Lcc2Sp {
-    pub lat1: f64
-    pub lat2: f64
-    pub lat0: f64
-    pub lon0: f64
-    pub x0: f64
-    pub y0: f64
-    pub a: f64 = 6_378_137.0
-    pub inv_f: f64 = 298.257223563
-    pub unit_to_m: f64 = 1.0
-    pub epsg: u32 = 0u32
+/// Convert geodetic `(lon_deg, lat_deg, h_m)` on ellipsoid `(a, inv_f)` to 3D ECEF `(X, Y, Z)` meters.
+pub fn geodetic_to_ecef(lon_deg: f64, lat_deg: f64, h: f64, a: f64, inv_f: f64) -> (f64, f64, f64) {
+    let ell = terrio_crs.math.Ell.from_a_rf(a, inv_f)
+    let v = terrio_crs.datum.to_cart(
+        ell,
+        lon_deg * terrio_crs.math.DEG_TO_RAD,
+        lat_deg * terrio_crs.math.DEG_TO_RAD,
+        h,
+    )
+    (v.x, v.y, v.z)
 }
 
-/// General Transverse Mercator projection parameters with optional Helmert datum shift.
-@derive(Eq, Show)
-pub struct TmCustom {
-    pub lat0: f64
-    pub lon0: f64
-    pub k0: f64
-    pub x0: f64
-    pub y0: f64
-    pub a: f64 = 6_378_137.0
-    pub inv_f: f64 = 298.257223563
-    pub datum_shift: DatumShift = DatumShift {
-        dx: 0.0
-        dy: 0.0
-        dz: 0.0
-        rx: 0.0
-        ry: 0.0
-        rz: 0.0
-        ds: 0.0
-    }
-    pub unit_to_m: f64 = 1.0
-    pub epsg: u32 = 0u32
+/// Convert 3D ECEF `(X, Y, Z)` meters to geodetic `(lon_deg, lat_deg, h_m)` on ellipsoid `(a, inv_f)`.
+pub fn ecef_to_geodetic(x: f64, y: f64, z: f64, a: f64, inv_f: f64) -> (f64, f64, f64) {
+    let ell = terrio_crs.math.Ell.from_a_rf(a, inv_f)
+    let v = terrio_crs.datum.from_cart(ell, terrio_crs.datum.Vec3 { x, y, z })
+    (v.x * terrio_crs.math.RAD_TO_DEG, v.y * terrio_crs.math.RAD_TO_DEG, v.z)
 }
 
-/// Polar Stereographic projection parameters (`EPSG:3413` North, `EPSG:3031` South, `+proj=stere`).
-@derive(Copy, Eq, Show)
-pub struct PolarStereo {
-    pub is_north: bool
-    pub lat_ts: f64
-    pub lon0: f64
-    pub x0: f64 = 0.0
-    pub y0: f64 = 0.0
-    pub a: f64 = 6_378_137.0
-    pub inv_f: f64 = 298.257223563
-    pub epsg: u32 = 0u32
+/// Apply a 7-parameter Helmert / Bursa-Wolf transform to ECEF `(x, y, z)`.
+/// `inverse == false` applies local -> WGS84 (`Forward`), `inverse == true` applies WGS84 -> local (`Inverse`).
+pub fn helmert_7param(x: f64, y: f64, z: f64, shift: DatumShift, inverse: bool) -> (f64, f64, f64) {
+    if shift.is_zero() { return (x, y, z) }
+    let h = terrio_crs.datum.Helmert.from_params(
+        terrio_crs.datum.Vec3 { x: shift.dx, y: shift.dy, z: shift.dz },
+        terrio_crs.datum.Vec3 { x: shift.rx, y: shift.ry, z: shift.rz },
+        shift.ds,
+        .PositionVector,
+        .Exact,
+        terrio_crs.datum.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    )
+    let dir: terrio_crs.datum.Direction = if inverse { .Inverse } else { .Forward }
+    let out = terrio_crs.datum.Helmert.apply(h, terrio_crs.datum.Vec3 { x, y, z }, dir)
+    (out.x, out.y, out.z)
 }
 
-/// Equidistant Cylindrical / Plate Carrée projection parameters (`EPSG:4087`, `+proj=eqc`).
-@derive(Copy, Eq, Show)
-pub struct Eqc {
-    pub lat_ts: f64 = 0.0
-    pub lat0: f64 = 0.0
-    pub lon0: f64 = 0.0
-    pub x0: f64 = 0.0
-    pub y0: f64 = 0.0
-    pub a: f64 = 6_378_137.0
-    pub epsg: u32 = 4087u32
+// ============================================================================
+// Parsed CRS & Reusable Transform Wrappers over `terrio_crs`
+// ============================================================================
+
+/// Parsed Coordinate Reference System backed by `terrio_crs.Crs`.
+pub struct CrsKind {
+    pub inner: terrio_crs.Crs
 }
 
-/// Cylindrical Equal Area projection parameters (`EPSG:6933` EASE-Grid 2.0, `+proj=cea`).
-@derive(Copy, Eq, Show)
-pub struct Cea {
-    pub lat_ts: f64 = 30.0
-    pub lon0: f64 = 0.0
-    pub x0: f64 = 0.0
-    pub y0: f64 = 0.0
-    pub a: f64 = 6_378_137.0
-    pub inv_f: f64 = 298.257223563
-    pub epsg: u32 = 6933u32
-}
-
-/// Parameterized Albers Equal Area Conic (`+proj=aea`).
-@derive(Eq, Show)
-pub struct AlbersCustom {
-    pub lat1: f64
-    pub lat2: f64
-    pub lat0: f64
-    pub lon0: f64
-    pub x0: f64 = 0.0
-    pub y0: f64 = 0.0
-    pub a: f64 = 6_378_137.0
-    pub inv_f: f64 = 298.257223563
-    pub epsg: u32 = 0u32
-}
-
-/// Parameterized Lambert Azimuthal Equal Area (`+proj=laea`).
-@derive(Copy, Eq, Show)
-pub struct LaeaCustom {
-    pub lat0: f64
-    pub lon0: f64
-    pub x0: f64 = 0.0
-    pub y0: f64 = 0.0
-    pub a: f64 = 6_378_137.0
-    pub inv_f: f64 = 298.257223563
-    pub epsg: u32 = 0u32
-}
-
-@derive(Eq, Show)
-pub enum CrsKind {
-    Wgs84 // EPSG:4326 / OGC:CRS84 / EPSG:4269
-    Etrs89 // EPSG:4258 (ETRS89 geographic, GRS80)
-    WebMercator // EPSG:3857 / EPSG:900913
-    UtmNorth { zone: u8 } // EPSG:32601..=32660
-    UtmSouth { zone: u8 } // EPSG:32701..=32760
-    ConusAlbers // EPSG:5070 (NAD83 / Conus Albers)
-    LaeaEurope // EPSG:3035 (ETRS89 / LAEA Europe)
-    Lcc2Sp(Lcc2Sp) // EPSG:2154, 3978, 32148, 2263, +proj=lcc
-    TmCustom(TmCustom) // EPSG:27700, 2157, +proj=tmerc
-    PolarStereo(PolarStereo) // EPSG:3413, 3031, +proj=stere
-    Eqc(Eqc) // EPSG:4087, +proj=eqc
-    Cea(Cea) // EPSG:6933, +proj=cea
-    AlbersCustom(AlbersCustom) // +proj=aea
-    LaeaCustom(LaeaCustom) // +proj=laea
-}
-
-// --- Pre-registered EPSG projection presets ---
-
-priv fn preset_epsg_2154() -> Lcc2Sp {
-    // RGF93 / Lambert-93 (France)
-    Lcc2Sp {
-        lat1: 49.0
-        lat2: 44.0
-        lat0: 46.5
-        lon0: 3.0
-        x0: 700_000.0
-        y0: 6_600_000.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        unit_to_m: 1.0
-        epsg: 2154u32
+impl std.Eq for CrsKind {
+    pub fn eq(a: CrsKind, b: CrsKind) -> bool {
+        terrio_crs.Crs.equivalent(a.inner, b.inner)
     }
 }
 
-priv fn preset_epsg_3978() -> Lcc2Sp {
-    // NAD83 / Canada Atlas Lambert
-    Lcc2Sp {
-        lat1: 49.0
-        lat2: 77.0
-        lat0: 49.0
-        lon0: -95.0
-        x0: 0.0
-        y0: 0.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        unit_to_m: 1.0
-        epsg: 3978u32
-    }
+/// Reusable coordinate transformation backed by `terrio_crs.Transform`.
+pub struct CrsTransform {
+    pub inner: terrio_crs.Transform
 }
 
-priv fn preset_epsg_32148() -> Lcc2Sp {
-    // NAD83 / Washington North (m)
-    Lcc2Sp {
-        lat1: 48.0 + 44.0 / 60.0
-        lat2: 47.5
-        lat0: 47.0
-        lon0: -(120.0 + 50.0 / 60.0)
-        x0: 500_000.0
-        y0: 0.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        unit_to_m: 1.0
-        epsg: 32148u32
-    }
-}
-
-priv fn preset_epsg_2263() -> Lcc2Sp {
-    // NAD83 / New York Long Island (ftUS)
-    Lcc2Sp {
-        lat1: 41.0 + 2.0 / 60.0
-        lat2: 40.0 + 40.0 / 60.0
-        lat0: 40.0 + 10.0 / 60.0
-        lon0: -74.0
-        x0: 300_000.0
-        y0: 0.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        unit_to_m: US_SURVEY_FOOT_M
-        epsg: 2263u32
-    }
-}
-
-priv fn preset_epsg_27700() -> TmCustom {
-    // OSGB36 / British National Grid (Airy 1830 + 7-param Helmert)
-    TmCustom {
-        lat0: 49.0
-        lon0: -2.0
-        k0: 0.9996012717
-        x0: 400_000.0
-        y0: -100_000.0
-        a: AIRY1830_A
-        inv_f: AIRY1830_INV_F
-        datum_shift: DatumShift.osgb36()
-        unit_to_m: 1.0
-        epsg: 27700u32
-    }
-}
-
-priv fn preset_epsg_26910() -> TmCustom {
-    // NAD83 / UTM zone 10N (GRS80)
-    TmCustom {
-        lat0: 0.0
-        lon0: -123.0
-        k0: 0.9996
-        x0: 500_000.0
-        y0: 0.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        datum_shift: DatumShift.none()
-        unit_to_m: 1.0
-        epsg: 26910u32
-    }
-}
-
-priv fn preset_epsg_25832() -> TmCustom {
-    // ETRS89 / UTM zone 32N (GRS80)
-    TmCustom {
-        lat0: 0.0
-        lon0: 9.0
-        k0: 0.9996
-        x0: 500_000.0
-        y0: 0.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        datum_shift: DatumShift.none()
-        unit_to_m: 1.0
-        epsg: 25832u32
-    }
-}
-
-priv fn preset_epsg_7856() -> TmCustom {
-    // GDA2020 / MGA zone 56 (GRS80, southern hemisphere)
-    TmCustom {
-        lat0: 0.0
-        lon0: 153.0
-        k0: 0.9996
-        x0: 500_000.0
-        y0: 10_000_000.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        datum_shift: DatumShift.none()
-        unit_to_m: 1.0
-        epsg: 7856u32
-    }
-}
-
-priv fn preset_epsg_2193() -> TmCustom {
-    // NZGD2000 / New Zealand Transverse Mercator 2000 (GRS80)
-    TmCustom {
-        lat0: 0.0
-        lon0: 173.0
-        k0: 0.9996
-        x0: 1_600_000.0
-        y0: 10_000_000.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        datum_shift: DatumShift.none()
-        unit_to_m: 1.0
-        epsg: 2193u32
-    }
-}
-
-priv fn preset_epsg_26711() -> TmCustom {
-    // NAD27 / UTM zone 11N (Clarke 1866 + NAD27 CONUS 3-parameter Helmert)
-    TmCustom {
-        lat0: 0.0
-        lon0: -117.0
-        k0: 0.9996
-        x0: 500_000.0
-        y0: 0.0
-        a: CLARKE1866_A
-        inv_f: CLARKE1866_INV_F
-        datum_shift: DatumShift.nad27()
-        unit_to_m: 1.0
-        epsg: 26711u32
-    }
-}
-
-priv fn preset_epsg_2157() -> TmCustom {
-    // IRENET95 / Irish Transverse Mercator
-    TmCustom {
-        lat0: 53.5
-        lon0: -8.0
-        k0: 0.99982
-        x0: 600_000.0
-        y0: 750_000.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        datum_shift: DatumShift.none()
-        unit_to_m: 1.0
-        epsg: 2157u32
-    }
-}
-
-priv fn preset_epsg_3413() -> PolarStereo {
-    // WGS 84 / NSIDC Sea Ice Polar Stereographic North
-    PolarStereo {
-        is_north: true
-        lat_ts: 70.0
-        lon0: -45.0
-        x0: 0.0
-        y0: 0.0
-        a: WGS84_A
-        inv_f: WGS84_INV_F
-        epsg: 3413u32
-    }
-}
-
-priv fn preset_epsg_3031() -> PolarStereo {
-    // WGS 84 / Antarctic Polar Stereographic
-    PolarStereo {
-        is_north: false
-        lat_ts: -71.0
-        lon0: 0.0
-        x0: 0.0
-        y0: 0.0
-        a: WGS84_A
-        inv_f: WGS84_INV_F
-        epsg: 3031u32
-    }
-}
-
-priv fn preset_epsg_4087() -> Eqc {
-    Eqc {
-        lat_ts: 0.0
-        lat0: 0.0
-        lon0: 0.0
-        x0: 0.0
-        y0: 0.0
-        a: WGS84_A
-        epsg: 4087u32
-    }
-}
-
-priv fn preset_epsg_6933() -> Cea {
-    // WGS 84 / NSIDC EASE-Grid 2.0 Global
-    Cea {
-        lat_ts: 30.0
-        lon0: 0.0
-        x0: 0.0
-        y0: 0.0
-        a: WGS84_A
-        inv_f: WGS84_INV_F
-        epsg: 6933u32
-    }
+priv fn map_crs_err(e: terrio_crs.proj.CrsError) -> Error {
+    .Unsupported { message: e.message.clone() }
 }
 
 priv fn upper_ascii_crs(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
     let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len())
-    for i in 0..b.len() {
-        let c = b[i]
-        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    if b.is_empty() { return false }
+    for ch in b {
+        if ch < '0' || ch > '9' { return false }
     }
-    out.to_str() ?? s.clone()
+    true
 }
 
-priv fn lower_ascii_crs(s: str) -> str {
-    let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len())
-    for i in 0..b.len() {
-        let c = b[i]
-        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+priv fn normalize_crs_spec(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if is_ascii_digits(trimmed) {
+        if trimmed == "900913" { return "EPSG:3857" }
+        return "EPSG:$trimmed"
     }
-    out.to_str() ?? s.clone()
+    let u = upper_ascii_crs(trimmed)
+    if u == "EPSG:900913" {
+        return "EPSG:3857"
+    }
+    trimmed
 }
 
-priv fn parse_proj_f64(m: Map<str, str>, key: str, default: f64) -> f64 {
-    if m.lookup(key) is .Some(v) {
-        if (try std.num.parse_f64(v)).ok() is .Some(f) { return f }
-    }
-    default
-}
-
-priv fn parse_towgs84(raw: str) -> DatumShift {
-    let parts = raw.split(",")
-    let vals: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    let n = std.num.min(parts.len(), 7)
-    for i in 0..n {
-        if (try std.num.parse_f64(parts[i].trim())).ok() is .Some(v) {
-            vals[i] = v
-        }
-    }
-    DatumShift {
-        dx: vals[0]
-        dy: vals[1]
-        dz: vals[2]
-        rx: vals[3]
-        ry: vals[4]
-        rz: vals[5]
-        ds: vals[6]
-    }
-}
-
-priv fn parse_proj_string(raw: str) -> CrsKind fails { Error } {
-    let params: Map<str, str> = Map.new()
-    let toks = raw.split(" ")
-    for tok in toks {
-        let t = tok.trim()
-        if t.is_empty() { continue }
-        let clean: str = if t.starts_with("+") { t[1..].clone() } else { t }
-        if (try clean.find("=")).ok() is .Some(eq) {
-            let k = lower_ascii_crs(clean[0..eq].clone())
-            let v = clean[(eq + 1)..].clone()
-            params.insert(move k, move v)
-        } else {
-            params.insert(lower_ascii_crs(clean), "1")
-        }
-    }
-    let .Some(proj_raw) = params.lookup("proj") else {
-        fail .Unsupported { message: "PROJ string missing +proj: '$raw'" }
-    }
-    let proj = lower_ascii_crs(proj_raw)
-
-    // Ellipsoid & datum resolution
-    let a = WGS84_A
-    let inv_f = WGS84_INV_F
-    let shift = DatumShift.none()
-    if params.lookup("ellps") is .Some(el) {
-        let eu = upper_ascii_crs(el)
-        if eu == "GRS80" {
-            a = GRS80_A
-            inv_f = GRS80_INV_F
-        } else if eu == "AIRY" {
-            a = AIRY1830_A
-            inv_f = AIRY1830_INV_F
-        } else if eu == "CLRK66" {
-            a = CLARKE1866_A
-            inv_f = CLARKE1866_INV_F
-        }
-    }
-    if params.lookup("datum") is .Some(dt) {
-        let du = upper_ascii_crs(dt)
-        if du == "OSGB36" {
-            a = AIRY1830_A
-            inv_f = AIRY1830_INV_F
-            shift = DatumShift.osgb36()
-        } else if du == "NAD27" {
-            a = CLARKE1866_A
-            inv_f = CLARKE1866_INV_F
-            shift = DatumShift.nad27()
-        } else if du == "NAD83" {
-            a = GRS80_A
-            inv_f = GRS80_INV_F
-        }
-    }
-    if params.lookup("a") is .Some(av) {
-        if (try std.num.parse_f64(av)).ok() is .Some(af) { a = af }
-    }
-    if params.lookup("rf") is .Some(rv) {
-        if (try std.num.parse_f64(rv)).ok() is .Some(rf) { inv_f = rf }
-    } else if params.lookup("f") is .Some(fv) {
-        if (try std.num.parse_f64(fv)).ok() is .Some(ff) {
-            if ff > 0.0 { inv_f = 1.0 / ff }
-        }
-    } else if params.lookup("b") is .Some(bv) {
-        if (try std.num.parse_f64(bv)).ok() is .Some(bf) {
-            if a > bf { inv_f = a / (a - bf) }
-        }
-    }
-    if params.lookup("towgs84") is .Some(tw) {
-        shift = parse_towgs84(tw)
-    }
-
-    let unit_to_m = 1.0
-    if params.lookup("units") is .Some(un) {
-        let ul = lower_ascii_crs(un)
-        if ul == "us-ft" { unit_to_m = US_SURVEY_FOOT_M }
-        else if ul == "ft" { unit_to_m = INTL_FOOT_M }
-        else if ul == "km" { unit_to_m = 1000.0 }
-    }
-    if params.lookup("to_meter") is .Some(tmv) {
-        if (try std.num.parse_f64(tmv)).ok() is .Some(tf) { unit_to_m = tf }
-    }
-
-    if proj == "longlat" || proj == "latlong" {
-        return .Wgs84
-    }
-    if proj == "merc" {
-        return .WebMercator
-    }
-    if proj == "utm" {
-        let z = parse_proj_f64(params, "zone", 1.0).to_u8()
-        if z < 1u8 || z > 60u8 {
-            fail .Unsupported { message: "invalid UTM zone in PROJ '$raw'" }
-        }
-        if params.contains("south") {
-            return .UtmSouth { zone: z }
-        }
-        return .UtmNorth { zone: z }
-    }
-    if proj == "lcc" {
-        let lat0 = parse_proj_f64(params, "lat_0", 0.0)
-        let lat1 = parse_proj_f64(params, "lat_1", lat0)
-        let lat2 = parse_proj_f64(params, "lat_2", lat1)
-        let lon0 = parse_proj_f64(params, "lon_0", 0.0)
-        let x0 = parse_proj_f64(params, "x_0", 0.0)
-        let y0 = parse_proj_f64(params, "y_0", 0.0)
-        return .Lcc2Sp(Lcc2Sp { lat1, lat2, lat0, lon0, x0, y0, a, inv_f, unit_to_m, epsg: 0u32 })
-    }
-    if proj == "tmerc" {
-        let lat0 = parse_proj_f64(params, "lat_0", 0.0)
-        let lon0 = parse_proj_f64(params, "lon_0", 0.0)
-        let k0 = parse_proj_f64(params, "k_0", parse_proj_f64(params, "k", 1.0))
-        let x0 = parse_proj_f64(params, "x_0", 0.0)
-        let y0 = parse_proj_f64(params, "y_0", 0.0)
-        return .TmCustom(TmCustom {
-            lat0
-            lon0
-            k0
-            x0
-            y0
-            a
-            inv_f
-            datum_shift: shift
-            unit_to_m
-            epsg: 0u32
-        })
-    }
-    if proj == "stere" {
-        let lat0 = parse_proj_f64(params, "lat_0", 90.0)
-        let is_north = lat0 >= 0.0
-        let lat_ts = parse_proj_f64(params, "lat_ts", lat0)
-        let lon0 = parse_proj_f64(params, "lon_0", 0.0)
-        let x0 = parse_proj_f64(params, "x_0", 0.0)
-        let y0 = parse_proj_f64(params, "y_0", 0.0)
-        return .PolarStereo(PolarStereo { is_north, lat_ts, lon0, x0, y0, a, inv_f, epsg: 0u32 })
-    }
-    if proj == "eqc" {
-        let lat_ts = parse_proj_f64(params, "lat_ts", 0.0)
-        let lat0 = parse_proj_f64(params, "lat_0", 0.0)
-        let lon0 = parse_proj_f64(params, "lon_0", 0.0)
-        let x0 = parse_proj_f64(params, "x_0", 0.0)
-        let y0 = parse_proj_f64(params, "y_0", 0.0)
-        return .Eqc(Eqc { lat_ts, lat0, lon0, x0, y0, a, epsg: 0u32 })
-    }
-    if proj == "cea" {
-        let lat_ts = parse_proj_f64(params, "lat_ts", 0.0)
-        let lon0 = parse_proj_f64(params, "lon_0", 0.0)
-        let x0 = parse_proj_f64(params, "x_0", 0.0)
-        let y0 = parse_proj_f64(params, "y_0", 0.0)
-        return .Cea(Cea { lat_ts, lon0, x0, y0, a, inv_f, epsg: 0u32 })
-    }
-    if proj == "aea" {
-        let lat1 = parse_proj_f64(params, "lat_1", 29.5)
-        let lat2 = parse_proj_f64(params, "lat_2", 45.5)
-        let lat0 = parse_proj_f64(params, "lat_0", 23.0)
-        let lon0 = parse_proj_f64(params, "lon_0", -96.0)
-        let x0 = parse_proj_f64(params, "x_0", 0.0)
-        let y0 = parse_proj_f64(params, "y_0", 0.0)
-        return .AlbersCustom(AlbersCustom { lat1, lat2, lat0, lon0, x0, y0, a, inv_f, epsg: 0u32 })
-    }
-    if proj == "laea" {
-        let lat0 = parse_proj_f64(params, "lat_0", 52.0)
-        let lon0 = parse_proj_f64(params, "lon_0", 10.0)
-        let x0 = parse_proj_f64(params, "x_0", 0.0)
-        let y0 = parse_proj_f64(params, "y_0", 0.0)
-        return .LaeaCustom(LaeaCustom { lat0, lon0, x0, y0, a, inv_f, epsg: 0u32 })
-    }
-    fail .Unsupported { message: "unsupported PROJ projection '+proj=$proj' in '$raw'" }
-}
-
-priv fn wkt_parse_epsg_at(b: [u8], start: u64) -> Option<u64> {
-    // Expects position right after '[' of ID[...] or AUTHORITY[...].
-    let p = start
-    while p < b.len() && (b[p] == ' ' || b[p] == '\t' || b[p] == '\n' || b[p] == '\r') { p += 1 }
-    if p >= b.len() || b[p] != '"' { return .None }
-    p += 1
-    let auth_start = p
-    while p < b.len() && b[p] != '"' { p += 1 }
-    if p >= b.len() { return .None }
-    let auth = upper_ascii_crs(std.text.from_utf8_lossy(b[auth_start..p]))
-    p += 1
+priv fn parse_wkt_epsg_at(b: [u8], pos: u64) -> Option<u32> {
+    let p = pos
+    while p < b.len() && (b[p] == ' ' || b[p] == '\t' || b[p] == '"') { p += 1 }
+    if p + 4 > b.len() { return .None }
+    let auth = upper_ascii_crs((try std.text.from_utf8_slice(b[p..(p + 4)])).ok() ?? "")
     if auth != "EPSG" { return .None }
-    while p < b.len() && (b[p] == ' ' || b[p] == '\t' || b[p] == ',') { p += 1 }
-    if p < b.len() && b[p] == '"' { p += 1 }
-    let num_start = p
+    p += 4
+    while p < b.len() && (b[p] == '"' || b[p] == ' ' || b[p] == '\t' || b[p] == ',') { p += 1 }
+    let start = p
     while p < b.len() && b[p] >= '0' && b[p] <= '9' { p += 1 }
-    if p == num_start { return .None }
-    let ns = std.text.from_utf8_lossy(b[num_start..p])
-    (try std.num.parse_u64(ns)).ok()
+    if p == start { return .None }
+    let ns = (try std.text.from_utf8_slice(b[start..p])).ok() ?? ""
+    (try std.num.parse_u32(ns)).ok()
 }
 
-/// Extract the outermost (bracket depth 1) or final EPSG authority code from WKT1/WKT2.
-priv fn extract_wkt_epsg_code(wkt: str) -> Option<u64> {
+priv fn wkt_keyword_before(b: [u8], bracket_idx: u64) -> str {
+    let end = bracket_idx
+    while end > 0 && (b[end - 1] == ' ' || b[end - 1] == '\t') { end -= 1 }
+    let start = end
+    while start > 0 {
+        let c = b[start - 1]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { start -= 1 } else { break }
+    }
+    upper_ascii_crs((try std.text.from_utf8_slice(b[start..end])).ok() ?? "")
+}
+
+/// Fallback extractor for abbreviated WKT snippets that carry an outer `ID["EPSG", code]`
+/// or `AUTHORITY["EPSG", "code"]` but omit full projection parameter nodes.
+priv fn extract_wkt_epsg_fallback(wkt: str) -> Option<u32> {
     let b: [u8] = wkt
     let depth: i64 = 0
     let in_quote = false
-    let outer_code: Option<u64> = .None
-    let last_code: Option<u64> = .None
-    let i: u64 = 0
-    while i < b.len() {
+    let outer_code: Option<u32> = .None
+    let last_code: Option<u32> = .None
+    for i in 0u64..b.len() {
         let ch = b[i]
         if ch == '"' {
             in_quote = !in_quote
-            i += 1
             continue
         }
-        if in_quote {
-            i += 1
-            continue
-        }
+        if in_quote { continue }
         if ch == '[' {
-            // Check preceding keyword (ID or AUTHORITY) at current depth
-            let kw_end = i
-            while kw_end > 0 && (b[kw_end - 1] == ' ' || b[kw_end - 1] == '\t') { kw_end -= 1 }
-            let kw_start = kw_end
-            while kw_start > 0 {
-                let c = b[kw_start - 1]
-                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
-                    kw_start -= 1
-                } else {
-                    break
-                }
-            }
-            let kw = upper_ascii_crs(std.text.from_utf8_lossy(b[kw_start..kw_end]))
-            if kw == "ID" || kw == "AUTHORITY" {
-                if wkt_parse_epsg_at(b, i + 1) is .Some(code) {
-                    last_code = .Some(code)
-                    if depth == 1 {
-                        outer_code = .Some(code)
-                    }
-                }
+            let kw = wkt_keyword_before(b, i)
+            if (kw == "ID" || kw == "AUTHORITY") && parse_wkt_epsg_at(b, i + 1) is .Some(code) {
+                last_code = .Some(code)
+                if depth == 1 { outer_code = .Some(code) }
             }
             depth += 1
-        } else if ch == ']' {
-            if depth > 0 { depth -= 1 }
+        } else if ch == ']' && depth > 0 {
+            depth -= 1
         }
-        i += 1
     }
     if outer_code.is_some() { outer_code } else { last_code }
 }
 
+/// Parse any CRS specification (`EPSG:<code>`, bare `<code>`, `ESRI:<code>`, `IAU:<code>`,
+/// `OGC:CRS84`, `WGS84`, `+proj=...`, WKT1, WKT2:2019, or PROJJSON).
 pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
-    let trimmed = raw.trim()
-    if trimmed.contains("+proj=") {
-        return parse_proj_string(trimmed)?
+    let norm = normalize_crs_spec(raw)
+    if norm.is_empty() {
+        fail .Unsupported { message: "empty CRS specification" }
     }
-    if trimmed.contains("[") && trimmed.contains("]") {
-        if extract_wkt_epsg_code(trimmed) is .Some(code) {
-            return CrsKind.parse("EPSG:$code")?
+    let primary = try terrio_crs.Crs.parse(norm)
+    match primary {
+        .Ok(c) => CrsKind { inner: move c }
+        .Err(e) => {
+            if norm.contains("[") && norm.contains("]") {
+                if extract_wkt_epsg_fallback(norm) is .Some(code) {
+                    let c = terrio_crs.Crs.from_epsg(code) catch {
+                        e2 => fail map_crs_err(e2)
+                    }
+                    return CrsKind { inner: move c }
+                }
+            }
+            fail map_crs_err(e)
         }
-        fail .Unsupported { message: "WKT CRS missing recognized EPSG authority: '$raw'" }
     }
-
-    let u = upper_ascii_crs(trimmed)
-    if u == "EPSG:4326" || u == "4326" || u == "OGC:CRS84" || u == "CRS84" || u == "WGS84"
-        || u == "EPSG:4269" || u == "4269"
-    {
-        return .Wgs84
-    }
-    if u == "EPSG:4258" || u == "4258" {
-        return .Etrs89
-    }
-    if u == "EPSG:3857" || u == "3857" || u == "EPSG:900913" || u == "WEB_MERCATOR" {
-        return .WebMercator
-    }
-    if u == "EPSG:5070" || u == "5070" {
-        return .ConusAlbers
-    }
-    if u == "EPSG:3035" || u == "3035" {
-        return .LaeaEurope
-    }
-    let num_str: str = if u.starts_with("EPSG:") {
-        let v: view str = u[5..]
-        v.to_owned()
-    } else {
-        u.clone()
-    }
-    if (try std.num.parse_u64(num_str)).ok() is .Some(code) {
-        if code >= 32601 && code <= 32660 {
-            return .UtmNorth { zone: (code - 32600).to_u8() }
-        }
-        if code >= 32701 && code <= 32760 {
-            return .UtmSouth { zone: (code - 32700).to_u8() }
-        }
-        if code == 2154 { return .Lcc2Sp(preset_epsg_2154()) }
-        if code == 3978 { return .Lcc2Sp(preset_epsg_3978()) }
-        if code == 26910 { return .TmCustom(preset_epsg_26910()) }
-        if code == 25832 { return .TmCustom(preset_epsg_25832()) }
-        if code == 7856 { return .TmCustom(preset_epsg_7856()) }
-        if code == 2193 { return .TmCustom(preset_epsg_2193()) }
-        if code == 26711 { return .TmCustom(preset_epsg_26711()) }
-        if code == 32148 { return .Lcc2Sp(preset_epsg_32148()) }
-        if code == 2263 { return .Lcc2Sp(preset_epsg_2263()) }
-        if code == 27700 { return .TmCustom(preset_epsg_27700()) }
-        if code == 2157 { return .TmCustom(preset_epsg_2157()) }
-        if code == 3413 { return .PolarStereo(preset_epsg_3413()) }
-        if code == 3031 { return .PolarStereo(preset_epsg_3031()) }
-        if code == 4087 { return .Eqc(preset_epsg_4087()) }
-        if code == 6933 { return .Cea(preset_epsg_6933()) }
-    }
-    fail .Unsupported { message: "unsupported CRS '$raw'" }
 }
 
+/// Construct a CRS directly from an EPSG code (8,545+ embedded CRSs + 585 compounds).
+pub fn CrsKind.from_epsg(code: u32) -> CrsKind fails { Error } {
+    let eff = if code == 900913u32 { 3857u32 } else { code }
+    let c = terrio_crs.Crs.from_epsg(eff) catch {
+        e => fail map_crs_err(e)
+    }
+    CrsKind { inner: move c }
+}
+
+/// Construct a CRS from an ESRI authority code (`ESRI:<code>`).
+pub fn CrsKind.from_esri(code: u32) -> CrsKind fails { Error } {
+    let c = terrio_crs.Crs.from_esri(code) catch {
+        e => fail map_crs_err(e)
+    }
+    CrsKind { inner: move c }
+}
+
+/// Construct a CRS from an IAU 2015 planetary code (`IAU:<code>`).
+pub fn CrsKind.from_iau(code: u32) -> CrsKind fails { Error } {
+    let c = terrio_crs.Crs.from_iau(code) catch {
+        e => fail map_crs_err(e)
+    }
+    CrsKind { inner: move c }
+}
+
+/// Return the EPSG authority code when known, or `0` for custom/non-EPSG definitions.
 pub fn CrsKind.epsg_code(c: CrsKind) -> u32 {
-    match c {
-        .Wgs84 => 4326u32
-        .Etrs89 => 4258u32
-        .WebMercator => 3857u32
-        .UtmNorth { zone } => 32600u32 + zone.to_u32()
-        .UtmSouth { zone } => 32700u32 + zone.to_u32()
-        .ConusAlbers => 5070u32
-        .LaeaEurope => 3035u32
-        .Lcc2Sp(p) => p.epsg
-        .TmCustom(p) => p.epsg
-        .PolarStereo(p) => p.epsg
-        .Eqc(p) => p.epsg
-        .Cea(p) => p.epsg
-        .AlbersCustom(p) => p.epsg
-        .LaeaCustom(p) => p.epsg
-    }
+    c.inner.epsg ?? 0u32
 }
 
-/// Emit GeoParquet 1.1 compliant PROJJSON snippet for `crs` (omitted when WGS84 default).
+/// Human-readable CRS name.
+pub fn CrsKind.name(c: CrsKind) -> str {
+    c.inner.name.clone()
+}
+
+/// Whether this CRS is geographic (angular longitude/latitude).
+pub fn CrsKind.is_geographic(c: CrsKind) -> bool {
+    c.inner.is_geographic
+}
+
+/// Whether this CRS uses North/East (latitude-first) authority axis order.
+pub fn CrsKind.has_north_east_axis_order(c: CrsKind) -> bool {
+    terrio_crs.Crs.has_north_east_axis_order(c.inner)
+}
+
+/// Check mathematical equivalence between two CRSs.
+pub fn CrsKind.equivalent(a: CrsKind, b: CrsKind) -> bool {
+    terrio_crs.Crs.equivalent(a.inner, b.inner)
+}
+
+/// Export this CRS as a PROJ4 string.
+pub fn CrsKind.to_proj4(c: CrsKind) -> str {
+    terrio_crs.Crs.to_proj4(c.inner)
+}
+
+/// Export this CRS as OGC WKT1.
+pub fn CrsKind.to_wkt1(c: CrsKind) -> str {
+    terrio_crs.Crs.to_wkt1(c.inner)
+}
+
+/// Export this CRS as ISO 19162:2019 WKT2.
+pub fn CrsKind.to_wkt2(c: CrsKind) -> str {
+    terrio_crs.Crs.to_wkt2(c.inner)
+}
+
+/// Export this CRS as PROJJSON v0.7.
+pub fn CrsKind.to_projjson(c: CrsKind) -> str {
+    terrio_crs.Crs.to_projjson(c.inner)
+}
+
+/// Emit GeoParquet 1.1 compliant PROJJSON snippet for `crs` (omitted when WGS84 / CRS84 default).
 pub fn crs_to_projjson(crs_str: str) -> Option<str> {
     let .Some(c) = (try CrsKind.parse(crs_str)).ok() else { return .None }
-    match c {
-        .Wgs84 => .None // GeoParquet 1.1 default is OGC:CRS84 (WGS84 lon/lat)
-        .Etrs89 => .Some(
-            r#"{"type":"GeographicCRS","name":"ETRS89","datum":{"type":"GeodeticReferenceFrame","name":"European Terrestrial Reference System 1989","ellipsoid":{"name":"GRS 1980","semi_major_axis":6378137,"inverse_flattening":298.257222101}},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Geodetic latitude","abbreviation":"Lat","direction":"north","unit":"degree"},{"name":"Geodetic longitude","abbreviation":"Lon","direction":"east","unit":"degree"}]},"id":{"authority":"EPSG","code":4258}}"#,
-        )
-        .WebMercator => .Some(
-            r#"{"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","id":{"authority":"EPSG","code":3857}}"#,
-        )
-        .UtmNorth { zone } => {
-            let code = 32600u32 + zone.to_u32()
-            .Some("{\"type\":\"ProjectedCRS\",\"name\":\"WGS 84 / UTM zone ${zone}N\",\"id\":{\"authority\":\"EPSG\",\"code\":$code}}")
-        }
-        .UtmSouth { zone } => {
-            let code = 32700u32 + zone.to_u32()
-            .Some("{\"type\":\"ProjectedCRS\",\"name\":\"WGS 84 / UTM zone ${zone}S\",\"id\":{\"authority\":\"EPSG\",\"code\":$code}}")
-        }
-        .ConusAlbers => .Some(
-            r#"{"type":"ProjectedCRS","name":"NAD83 / Conus Albers","id":{"authority":"EPSG","code":5070}}"#,
-        )
-        .LaeaEurope => .Some(
-            r#"{"type":"ProjectedCRS","name":"ETRS89-extended / LAEA Europe","id":{"authority":"EPSG","code":3035}}"#,
-        )
-        _ => {
-            let code = c.epsg_code()
-            if code == 0u32 { return .None }
-            let name = match code {
-                2154u32 => "RGF93 / Lambert-93"
-                3978u32 => "NAD83 / Canada Atlas Lambert"
-                26910u32 => "NAD83 / UTM zone 10N"
-                25832u32 => "ETRS89 / UTM zone 32N"
-                7856u32 => "GDA2020 / MGA zone 56"
-                2193u32 => "NZGD2000 / New Zealand Transverse Mercator 2000"
-                26711u32 => "NAD27 / UTM zone 11N"
-                32148u32 => "NAD83 / Washington North"
-                2263u32 => "NAD83 / New York Long Island (ftUS)"
-                27700u32 => "OSGB36 / British National Grid"
-                2157u32 => "IRENET95 / Irish Transverse Mercator"
-                3413u32 => "WGS 84 / NSIDC Sea Ice Polar Stereographic North"
-                3031u32 => "WGS 84 / Antarctic Polar Stereographic"
-                4087u32 => "WGS 84 / World Equidistant Cylindrical"
-                6933u32 => "WGS 84 / NSIDC EASE-Grid 2.0 Global"
-                _ => "Projected CRS"
-            }
-            .Some("{\"type\":\"ProjectedCRS\",\"name\":\"$name\",\"id\":{\"authority\":\"EPSG\",\"code\":$code}}")
+    if c.epsg_code() == 4326u32 {
+        return .None // GeoParquet 1.1 default is OGC:CRS84 (WGS84 lon/lat)
+    }
+    .Some(c.to_projjson())
+}
+
+/// Build a reusable CRS transform using GIS `(x/lon, y/lat)` axis order (`always_xy = true`).
+pub fn CrsTransform.new(src: CrsKind, dst: CrsKind) -> CrsTransform {
+    CrsTransform { inner: terrio_crs.Transform.new(src.inner, dst.inner) }
+}
+
+/// Build a reusable CRS transform with explicit `always_xy` axis-order control.
+pub fn CrsTransform.with_always_xy(src: CrsKind, dst: CrsKind, always_xy: bool) -> CrsTransform {
+    let opts = terrio_crs.TransformOptions { always_xy, allow_ballpark: true }
+    CrsTransform { inner: terrio_crs.Transform.with_options(src.inner, dst.inner, opts) }
+}
+
+/// Build a reusable CRS transform directly from two CRS specification strings (`always_xy = true`).
+pub fn CrsTransform.from_specs(src_crs: str, dst_crs: str) -> CrsTransform fails { Error } {
+    CrsTransform.from_specs_xy(src_crs, dst_crs, true)?
+}
+
+/// Build a reusable CRS transform directly from two CRS specification strings with explicit `always_xy`.
+pub fn CrsTransform.from_specs_xy(src_crs: str, dst_crs: str, always_xy: bool) -> CrsTransform fails { Error } {
+    let sn = normalize_crs_spec(src_crs)
+    let dn = normalize_crs_spec(dst_crs)
+    if sn.is_empty() || dn.is_empty() {
+        fail .Unsupported { message: "empty CRS specification" }
+    }
+    let opts = terrio_crs.TransformOptions { always_xy, allow_ballpark: true }
+    let fast = try terrio_crs.Transform.from_specs_with_options(sn, dn, opts)
+    match fast {
+        .Ok(tf) => CrsTransform { inner: move tf }
+        .Err(_) => {
+            let src = CrsKind.parse(src_crs)?
+            let dst = CrsKind.parse(dst_crs)?
+            CrsTransform.with_always_xy(src, dst, always_xy)
         }
     }
 }
 
-priv fn deg_to_rad(d: f64) -> f64 { d * (std.f64.PI / 180.0) }
-priv fn rad_to_deg(r: f64) -> f64 { r * (180.0 / std.f64.PI) }
-
-priv fn ellps_e2(inv_f: f64) -> f64 {
-    let f = 1.0 / inv_f
-    2.0 * f - f * f
-}
-
-// ============================================================================
-// 7-Parameter Helmert / Bursa-Wolf 3D Geocentric Datum Transformation
-// ============================================================================
-
-/// Convert geodetic `(lon_deg, lat_deg, h_m)` on ellipsoid `(a, inv_f)` to 3D ECEF `(X, Y, Z)` meters.
-pub fn geodetic_to_ecef(lon_deg: f64, lat_deg: f64, h: f64, a: f64, inv_f: f64) -> (f64, f64, f64) {
-    let e2 = ellps_e2(inv_f)
-    let phi = deg_to_rad(lat_deg)
-    let lam = deg_to_rad(lon_deg)
-    let sin_p = std.f64.sin(phi)
-    let cos_p = std.f64.cos(phi)
-    let nu = a / std.f64.sqrt(1.0 - e2 * sin_p * sin_p)
-    let x = (nu + h) * cos_p * std.f64.cos(lam)
-    let y = (nu + h) * cos_p * std.f64.sin(lam)
-    let z = (nu * (1.0 - e2) + h) * sin_p
-    (x, y, z)
-}
-
-/// Convert 3D ECEF `(x, y, z)` meters to geodetic `(lon_deg, lat_deg, h_m)` on ellipsoid `(a, inv_f)`.
-pub fn ecef_to_geodetic(x: f64, y: f64, z: f64, a: f64, inv_f: f64) -> (f64, f64, f64) {
-    let f = 1.0 / inv_f
-    let e2 = 2.0 * f - f * f
-    let b = a * (1.0 - f)
-    let ep2 = (a * a - b * b) / (b * b)
-    let lon = std.f64.atan2(y, x)
-    let p = std.f64.hypot(x, y)
-    if p < 1e-12 {
-        let lat: f64 = if z >= 0.0 { 90.0 } else { -90.0 }
-        let h = std.f64.abs(z) - b
-        return (rad_to_deg(lon), lat, h)
+/// Transform a single `Point` using a prepared `CrsTransform`, preserving `z`, `has_z`, `m`, and `has_m`.
+pub fn CrsTransform.transform_point(tf: CrsTransform, p: Point) -> Point {
+    match try terrio_crs.Transform.transform_2d(tf.inner, p.x, p.y) {
+        .Ok(out) => Point { x: out.x, y: out.y, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
+        .Err(_) => Point { x: std.f64.NAN, y: std.f64.NAN, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
     }
-    let theta = std.f64.atan2(z * a, p * b)
-    let st = std.f64.sin(theta)
-    let ct = std.f64.cos(theta)
-    let phi = std.f64.atan2(z + ep2 * b * st * st * st, p - e2 * a * ct * ct * ct)
-    for _iter in 0..8 {
-        let sp = std.f64.sin(phi)
-        let nu = a / std.f64.sqrt(1.0 - e2 * sp * sp)
-        let next_phi = std.f64.atan2(z + e2 * nu * sp, p)
-        if std.f64.abs(next_phi - phi) < 1e-14 {
-            phi = next_phi
-            break
+}
+
+/// Transform a single 3D `Point` (also transforming `z` for 3D / compound CRSs), preserving `m` and `has_m`.
+pub fn CrsTransform.transform_point_3d(tf: CrsTransform, p: Point) -> Point {
+    let z_in = if p.has_z { p.z } else { 0.0 }
+    match try terrio_crs.Transform.transform_3d(tf.inner, p.x, p.y, z_in) {
+        .Ok(out) => Point {
+            x: out.x
+            y: out.y
+            z: if p.has_z { out.z } else { p.z }
+            has_z: p.has_z
+            m: p.m
+            has_m: p.has_m
         }
-        phi = next_phi
-    }
-    let sp = std.f64.sin(phi)
-    let cp = std.f64.cos(phi)
-    let nu = a / std.f64.sqrt(1.0 - e2 * sp * sp)
-    let h = if std.f64.abs(cp) > 1e-10 {
-        p / cp - nu
-    } else {
-        std.f64.abs(z) / std.f64.abs(sp) - nu * (1.0 - e2)
-    }
-    (rad_to_deg(lon), rad_to_deg(phi), h)
-}
-
-/// Apply 7-parameter Helmert Bursa-Wolf transform to 3D ECEF coordinates `(x, y, z)`.
-/// When `inverse = false`: transforms local datum -> WGS84 (Position Vector / PROJ `+towgs84`).
-/// When `inverse = true`: applies the exact 3x3 matrix inverse (WGS84 -> local datum).
-pub fn helmert_7param(x: f64, y: f64, z: f64, shift: DatumShift, inverse: bool) -> (f64, f64, f64) {
-    if shift.is_zero() { return (x, y, z) }
-    let arcsec_to_rad = std.f64.PI / (180.0 * 3600.0)
-    let rx = shift.rx * arcsec_to_rad
-    let ry = shift.ry * arcsec_to_rad
-    let rz = shift.rz * arcsec_to_rad
-    let s = 1.0 + shift.ds * 1e-6
-    if !inverse {
-        let nx = shift.dx + s * (x - rz * y + ry * z)
-        let ny = shift.dy + s * (rz * x + y - rx * z)
-        let nz = shift.dz + s * (-ry * x + rx * y + z)
-        return (nx, ny, nz)
-    }
-    // Exact inverse of (X_t - d) / s = R * X_s where R = [[1, -rz, ry], [rz, 1, -rx], [-ry, rx, 1]]
-    let ux = (x - shift.dx) / s
-    let uy = (y - shift.dy) / s
-    let uz = (z - shift.dz) / s
-    let det = 1.0 + rx * rx + ry * ry + rz * rz
-    let ix = ((1.0 + rx * rx) * ux + (rz + rx * ry) * uy + (-ry + rx * rz) * uz) / det
-    let iy = ((-rz + rx * ry) * ux + (1.0 + ry * ry) * uy + (rx + ry * rz) * uz) / det
-    let iz = ((ry + rx * rz) * ux + (-rx + ry * rz) * uy + (1.0 + rz * rz) * uz) / det
-    (ix, iy, iz)
-}
-
-priv fn datum_shift_geodetic(
-    lon: f64,
-    lat: f64,
-    a: f64,
-    inv_f: f64,
-    shift: DatumShift,
-    to_wgs84: bool,
-) -> (f64, f64) {
-    let same_ellps = std.f64.abs(a - WGS84_A) < 1.0 && std.f64.abs(inv_f - WGS84_INV_F) < 0.01
-    if shift.is_zero() && same_ellps {
-        return (lon, lat)
-    }
-    if to_wgs84 {
-        let (ex, ey, ez) = geodetic_to_ecef(lon, lat, 0.0, a, inv_f)
-        let (wx, wy, wz) = helmert_7param(ex, ey, ez, shift, false)
-        let (wlon, wlat, _) = ecef_to_geodetic(wx, wy, wz, WGS84_A, WGS84_INV_F)
-        (wlon, wlat)
-    } else {
-        let (wx, wy, wz) = geodetic_to_ecef(lon, lat, 0.0, WGS84_A, WGS84_INV_F)
-        let (ex, ey, ez) = helmert_7param(wx, wy, wz, shift, true)
-        let (llon, llat, _) = ecef_to_geodetic(ex, ey, ez, a, inv_f)
-        (llon, llat)
+        .Err(_) => Point { x: std.f64.NAN, y: std.f64.NAN, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
     }
 }
 
-// --- Web Mercator (EPSG:3857) ---
-priv fn wgs84_to_3857(lon: f64, lat: f64) -> (f64, f64) {
-    let clat = std.f64.clamp(lat, -85.05112877980659, 85.05112877980659)
-    let x = WGS84_A * deg_to_rad(lon)
-    let y = WGS84_A * std.f64.ln(std.f64.tan(std.f64.PI * 0.25 + deg_to_rad(clat) * 0.5))
-    (x, y)
-}
-
-priv fn from_3857_to_wgs84(x: f64, y: f64) -> (f64, f64) {
-    let lon = rad_to_deg(x / WGS84_A)
-    let lat = rad_to_deg(2.0 * std.f64.atan(std.f64.exp(y / WGS84_A)) - std.f64.HALF_PI)
-    (lon, lat)
-}
-
-// --- General Transverse Mercator (UTM + EPSG:27700 + EPSG:2157 + +proj=tmerc) ---
-priv fn meridian_arc_ellps(phi: f64, a: f64, e2: f64) -> f64 {
-    let e4 = e2 * e2
-    let e6 = e4 * e2
-    a * (
-        (1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0) * phi
-            - (3.0 * e2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0) * std.f64.sin(2.0 * phi)
-            + (15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0) * std.f64.sin(4.0 * phi)
-            - (35.0 * e6 / 3072.0) * std.f64.sin(6.0 * phi)
-    )
-}
-
-priv struct TmPrep {
-    lat0: f64 = 0.0
-    lon0: f64 = 0.0
-    k0: f64 = 1.0
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    a: f64 = 6_378_137.0
-    inv_f: f64 = 298.257223563
-    unit_to_m: f64 = 1.0
-    datum_shift: DatumShift = DatumShift { dx: 0.0, dy: 0.0, dz: 0.0, rx: 0.0, ry: 0.0, rz: 0.0, ds: 0.0 }
-    e2: f64 = 0.0
-    ep2: f64 = 0.0
-    m0: f64 = 0.0
-    e1: f64 = 0.0
-    e1_2: f64 = 0.0
-    e1_3: f64 = 0.0
-    e1_4: f64 = 0.0
-    mu_denom: f64 = 1.0
-}
-
-priv fn make_tm_prep(
-    lat0: f64,
-    lon0: f64,
-    k0: f64,
-    x0: f64,
-    y0: f64,
-    a: f64,
-    inv_f: f64,
-    unit_to_m: f64,
-    shift: DatumShift,
-) -> TmPrep {
-    let e2 = ellps_e2(inv_f)
-    let ep2 = e2 / (1.0 - e2)
-    let m0 = meridian_arc_ellps(deg_to_rad(lat0), a, e2)
-    let e4 = e2 * e2
-    let e6 = e4 * e2
-    let sqrt1 = std.f64.sqrt(1.0 - e2)
-    let e1 = (1.0 - sqrt1) / (1.0 + sqrt1)
-    let e1_2 = e1 * e1
-    let e1_3 = e1_2 * e1
-    let e1_4 = e1_2 * e1_2
-    let mu_denom = a * (1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0)
-    TmPrep {
-        lat0
-        lon0
-        k0
-        x0
-        y0
-        a
-        inv_f
-        unit_to_m
-        datum_shift: shift
-        e2
-        ep2
-        m0
-        e1
-        e1_2
-        e1_3
-        e1_4
-        mu_denom
+/// Transform a 2D `BBox` using 21 densified interior points per edge (antimeridian and pole safe).
+pub fn CrsTransform.transform_bbox(tf: CrsTransform, b: BBox) -> BBox fails { Error } {
+    let tb = terrio_crs.proj.Bounds2 {
+        min_x: b.min_x
+        min_y: b.min_y
+        max_x: b.max_x
+        max_y: b.max_y
     }
-}
-
-priv fn geodetic_to_tm(lon: f64, lat: f64, c: TmPrep) -> (f64, f64) {
-    let phi = deg_to_rad(lat)
-    let lam = deg_to_rad(lon - c.lon0)
-    let sin_p = std.f64.sin(phi)
-    let cos_p = std.f64.cos(phi)
-    let tan_p = std.f64.tan(phi)
-    let n = c.a / std.f64.sqrt(1.0 - c.e2 * sin_p * sin_p)
-    let t = tan_p * tan_p
-    let cc = c.ep2 * cos_p * cos_p
-    let aa = cos_p * lam
-    let m = meridian_arc_ellps(phi, c.a, c.e2)
-
-    let a2 = aa * aa
-    let a3 = a2 * aa
-    let a4 = a2 * a2
-    let a5 = a4 * aa
-    let a6 = a4 * a2
-
-    let easting = c.x0 + c.k0 * n * (
-        aa
-            + (1.0 - t + cc) * a3 / 6.0
-            + (5.0 - 18.0 * t + t * t + 72.0 * cc - 58.0 * c.ep2) * a5 / 120.0
-    )
-    let northing = c.y0 + c.k0 * (
-        (m - c.m0)
-            + n * tan_p * (
-                a2 / 2.0
-                    + (5.0 - t + 9.0 * cc + 4.0 * cc * cc) * a4 / 24.0
-                    + (61.0 - 58.0 * t + t * t + 600.0 * cc - 330.0 * c.ep2) * a6 / 720.0
-            )
-    )
-    (easting / c.unit_to_m, northing / c.unit_to_m)
-}
-
-priv fn tm_to_geodetic(x_in: f64, y_in: f64, c: TmPrep) -> (f64, f64) {
-    let x = x_in * c.unit_to_m - c.x0
-    let y = y_in * c.unit_to_m - c.y0
-    let m = c.m0 + y / c.k0
-    let mu = m / c.mu_denom
-
-    let phi1 = mu
-        + (3.0 * c.e1 / 2.0 - 27.0 * c.e1_3 / 32.0) * std.f64.sin(2.0 * mu)
-        + (21.0 * c.e1_2 / 16.0 - 55.0 * c.e1_4 / 32.0) * std.f64.sin(4.0 * mu)
-        + (151.0 * c.e1_3 / 96.0) * std.f64.sin(6.0 * mu)
-        + (1097.0 * c.e1_4 / 512.0) * std.f64.sin(8.0 * mu)
-
-    let sin1 = std.f64.sin(phi1)
-    let cos1 = std.f64.cos(phi1)
-    let tan1 = std.f64.tan(phi1)
-    let n1 = c.a / std.f64.sqrt(1.0 - c.e2 * sin1 * sin1)
-    let t1 = tan1 * tan1
-    let c1 = c.ep2 * cos1 * cos1
-    let r1 = c.a * (1.0 - c.e2) / std.f64.pow(1.0 - c.e2 * sin1 * sin1, 1.5)
-    let d = x / (n1 * c.k0)
-    let d2 = d * d
-    let d3 = d2 * d
-    let d4 = d2 * d2
-    let d5 = d4 * d
-    let d6 = d4 * d2
-
-    let lat = phi1 - (n1 * tan1 / r1) * (
-        d2 / 2.0
-            - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * c.ep2) * d4 / 24.0
-            + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 * t1 - 252.0 * c.ep2 - 3.0 * c1 * c1) * d6 / 720.0
-    )
-    let lon = deg_to_rad(c.lon0) + (
-        d
-            - (1.0 + 2.0 * t1 + c1) * d3 / 6.0
-            + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 * c1 + 8.0 * c.ep2 + 24.0 * t1 * t1) * d5 / 120.0
-    ) / cos1
-    (rad_to_deg(lon), rad_to_deg(lat))
-}
-
-priv fn make_tm_prep_custom(p: TmCustom) -> TmPrep {
-    make_tm_prep(p.lat0, p.lon0, p.k0, p.x0, p.y0, p.a, p.inv_f, p.unit_to_m, p.datum_shift)
-}
-
-priv fn wgs84_to_tm_custom(lon: f64, lat: f64, c: TmPrep) -> (f64, f64) {
-    let (llon, llat) = datum_shift_geodetic(lon, lat, c.a, c.inv_f, c.datum_shift, false)
-    geodetic_to_tm(llon, llat, c)
-}
-
-priv fn tm_custom_to_wgs84(x: f64, y: f64, c: TmPrep) -> (f64, f64) {
-    let (llon, llat) = tm_to_geodetic(x, y, c)
-    datum_shift_geodetic(llon, llat, c.a, c.inv_f, c.datum_shift, true)
-}
-
-// --- Conformal helpers shared by LCC 2SP and Polar Stereographic ---
-priv fn conformal_t(phi: f64, e: f64) -> f64 {
-    let es = e * std.f64.sin(phi)
-    std.f64.tan(std.f64.PI * 0.25 - phi * 0.5) / std.f64.pow((1.0 - es) / (1.0 + es), e * 0.5)
-}
-
-priv fn conformal_m(phi: f64, e2: f64) -> f64 {
-    let s = std.f64.sin(phi)
-    std.f64.cos(phi) / std.f64.sqrt(1.0 - e2 * s * s)
-}
-
-priv fn conformal_t_to_phi(t: f64, e: f64) -> f64 {
-    let phi = std.f64.HALF_PI - 2.0 * std.f64.atan(t)
-    for _iter in 0..12 {
-        let es = e * std.f64.sin(phi)
-        let next_phi = std.f64.HALF_PI - 2.0 * std.f64.atan(t * std.f64.pow((1.0 - es) / (1.0 + es), e * 0.5))
-        if std.f64.abs(next_phi - phi) < 1e-13 {
-            return next_phi
-        }
-        phi = next_phi
+    let out = terrio_crs.Transform.transform_bounds(tf.inner, tb) catch {
+        e => fail map_crs_err(e)
     }
-    phi
+    BBox { min_x: out.min_x, min_y: out.min_y, max_x: out.max_x, max_y: out.max_y }
 }
 
-// --- Lambert Conformal Conic 2SP (`EPSG:2154`, `3978`, `32148`, `2263`, `+proj=lcc`) ---
-priv struct LccPrep {
-    e: f64 = 0.0
-    n: f64 = 0.0
-    big_f: f64 = 0.0
-    rho0: f64 = 0.0
-    lon0: f64 = 0.0
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    a: f64 = 6_378_137.0
-    unit_to_m: f64 = 1.0
-}
-
-priv fn make_lcc_prep(p: Lcc2Sp) -> LccPrep {
-    let e2 = ellps_e2(p.inv_f)
-    let e = std.f64.sqrt(e2)
-    let phi1 = deg_to_rad(p.lat1)
-    let phi2 = deg_to_rad(p.lat2)
-    let phi0 = deg_to_rad(p.lat0)
-    let m1 = conformal_m(phi1, e2)
-    let m2 = conformal_m(phi2, e2)
-    let t1 = conformal_t(phi1, e)
-    let t2 = conformal_t(phi2, e)
-    let t0 = conformal_t(phi0, e)
-    let n = if std.f64.abs(phi1 - phi2) < 1e-10 {
-        std.f64.sin(phi1)
-    } else {
-        (std.f64.ln(m1) - std.f64.ln(m2)) / (std.f64.ln(t1) - std.f64.ln(t2))
-    }
-    let big_f = m1 / (n * std.f64.pow(t1, n))
-    let rho0 = if t0 <= 0.0 { 0.0 } else { p.a * big_f * std.f64.pow(t0, n) }
-    LccPrep {
-        e
-        n
-        big_f
-        rho0
-        lon0: p.lon0
-        x0: p.x0
-        y0: p.y0
-        a: p.a
-        unit_to_m: p.unit_to_m
-    }
-}
-
-priv fn wgs84_to_lcc2sp(lon: f64, lat: f64, c: LccPrep) -> (f64, f64) {
-    let t = conformal_t(deg_to_rad(lat), c.e)
-    let rho = if t <= 0.0 { 0.0 } else { c.a * c.big_f * std.f64.pow(t, c.n) }
-    let theta = c.n * deg_to_rad(lon - c.lon0)
-    let x_m = c.x0 + rho * std.f64.sin(theta)
-    let y_m = c.y0 + c.rho0 - rho * std.f64.cos(theta)
-    (x_m / c.unit_to_m, y_m / c.unit_to_m)
-}
-
-priv fn lcc2sp_to_wgs84(x: f64, y: f64, c: LccPrep) -> (f64, f64) {
-    let dx = x * c.unit_to_m - c.x0
-    let dy = c.rho0 - (y * c.unit_to_m - c.y0)
-    let sign_n = if c.n >= 0.0 { 1.0 } else { -1.0 }
-    let rho = sign_n * std.f64.hypot(dx, dy)
-    let theta = std.f64.atan2(sign_n * dx, sign_n * dy)
-    let lon = c.lon0 + rad_to_deg(theta / c.n)
-    if std.f64.abs(rho) < 1e-12 {
-        return (lon, if c.n >= 0.0 { 90.0 } else { -90.0 })
-    }
-    let t = std.f64.pow(rho / (c.a * c.big_f), 1.0 / c.n)
-    let phi = conformal_t_to_phi(t, c.e)
-    (lon, rad_to_deg(phi))
-}
-
-// --- Polar Stereographic (`EPSG:3413` North, `EPSG:3031` South, `+proj=stere`) ---
-@derive(Copy)
-priv struct PsPrep {
-    is_north: bool = true
-    lon0: f64 = 0.0
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    e: f64 = 0.0
-    rho_factor: f64 = 0.0
-}
-
-priv fn make_ps_prep(p: PolarStereo) -> PsPrep {
-    let e2 = ellps_e2(p.inv_f)
-    let e = std.f64.sqrt(e2)
-    let phi_c = std.f64.abs(deg_to_rad(p.lat_ts))
-    let rho_factor = if std.f64.abs(phi_c - std.f64.HALF_PI) < 1e-10 {
-        2.0 * p.a / std.f64.sqrt(std.f64.pow(1.0 + e, 1.0 + e) * std.f64.pow(1.0 - e, 1.0 - e))
-    } else {
-        let mc = conformal_m(phi_c, e2)
-        let tc = conformal_t(phi_c, e)
-        p.a * mc / tc
-    }
-    PsPrep { is_north: p.is_north, lon0: p.lon0, x0: p.x0, y0: p.y0, e, rho_factor }
-}
-
-priv fn wgs84_to_polar_stereo(lon: f64, lat: f64, c: PsPrep) -> (f64, f64) {
-    let sign = if c.is_north { 1.0 } else { -1.0 }
-    let phi_s = std.f64.clamp(sign * deg_to_rad(lat), -std.f64.HALF_PI + 1e-10, std.f64.HALF_PI)
-    let t = conformal_t(phi_s, c.e)
-    let rho = c.rho_factor * t
-    let dlam = deg_to_rad(lon - c.lon0)
-    let x = c.x0 + rho * std.f64.sin(dlam)
-    let y = if c.is_north { c.y0 - rho * std.f64.cos(dlam) } else { c.y0 + rho * std.f64.cos(dlam) }
-    (x, y)
-}
-
-priv fn polar_stereo_to_wgs84(x: f64, y: f64, c: PsPrep) -> (f64, f64) {
-    let dx = x - c.x0
-    let dy = y - c.y0
-    let rho = std.f64.hypot(dx, dy)
-    if rho < 1e-12 {
-        return (c.lon0, if c.is_north { 90.0 } else { -90.0 })
-    }
-    let t = rho / c.rho_factor
-    let dlam = if c.is_north { std.f64.atan2(dx, -dy) } else { std.f64.atan2(dx, dy) }
-    let lon = c.lon0 + rad_to_deg(dlam)
-    while lon > 180.0 { lon -= 360.0 }
-    while lon < -180.0 { lon += 360.0 }
-    let phi_s = conformal_t_to_phi(t, c.e)
-    let lat = if c.is_north { rad_to_deg(phi_s) } else { -rad_to_deg(phi_s) }
-    (lon, lat)
-}
-
-// --- Equidistant Cylindrical / Plate Carrée (`EPSG:4087`, `+proj=eqc`) ---
-@derive(Copy)
-priv struct EqcPrep {
-    lat0: f64 = 0.0
-    lon0: f64 = 0.0
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    a: f64 = 6_378_137.0
-    cos_ts: f64 = 1.0
-}
-
-priv fn make_eqc_prep(p: Eqc) -> EqcPrep {
-    EqcPrep {
-        lat0: p.lat0
-        lon0: p.lon0
-        x0: p.x0
-        y0: p.y0
-        a: p.a
-        cos_ts: std.f64.cos(deg_to_rad(p.lat_ts))
-    }
-}
-
-priv fn wgs84_to_eqc(lon: f64, lat: f64, c: EqcPrep) -> (f64, f64) {
-    let x = c.x0 + c.a * deg_to_rad(lon - c.lon0) * c.cos_ts
-    let y = c.y0 + c.a * deg_to_rad(lat - c.lat0)
-    (x, y)
-}
-
-priv fn eqc_to_wgs84(x: f64, y: f64, c: EqcPrep) -> (f64, f64) {
-    let lon = c.lon0 + rad_to_deg((x - c.x0) / (c.a * c.cos_ts))
-    let lat = c.lat0 + rad_to_deg((y - c.y0) / c.a)
-    (lon, lat)
-}
-
-// --- Authalic helpers shared by Albers, LAEA, and Cylindrical Equal Area (EPSG:6933) ---
-priv fn authalic_q_e(phi: f64, e2: f64, e: f64) -> f64 {
-    let s = std.f64.sin(phi)
-    (1.0 - e2) * (s / (1.0 - e2 * s * s) - (1.0 / (2.0 * e)) * std.f64.ln((1.0 - e * s) / (1.0 + e * s)))
-}
-
-priv fn authalic_q_to_phi(q: f64, e2: f64, e: f64, qp: f64) -> f64 {
-    let phi = std.f64.asin(std.f64.clamp(q / qp, -1.0, 1.0))
-    for _iter in 0..10 {
-        let s = std.f64.sin(phi)
-        let cos_p = std.f64.cos(phi)
-        if std.f64.abs(cos_p) < 1e-12 { break }
-        let dq = q - authalic_q_e(phi, e2, e)
-        let dphi = (1.0 - e2 * s * s) * (1.0 - e2 * s * s) / (2.0 * cos_p) * (dq / (1.0 - e2))
-        phi += dphi
-        if std.f64.abs(dphi) < 1e-13 { break }
-    }
-    phi
-}
-
-// --- Cylindrical Equal Area (`EPSG:6933` NSIDC EASE-Grid 2.0 Global, `+proj=cea`) ---
-@derive(Copy)
-priv struct CeaPrep {
-    e2: f64 = 0.0
-    e: f64 = 0.0
-    k0: f64 = 1.0
-    qp: f64 = 1.0
-    lon0: f64 = 0.0
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    a: f64 = 6_378_137.0
-}
-
-priv fn make_cea_prep(p: Cea) -> CeaPrep {
-    let e2 = ellps_e2(p.inv_f)
-    let e = std.f64.sqrt(e2)
-    let k0 = conformal_m(deg_to_rad(p.lat_ts), e2)
-    let qp = authalic_q_e(std.f64.HALF_PI, e2, e)
-    CeaPrep { e2, e, k0, qp, lon0: p.lon0, x0: p.x0, y0: p.y0, a: p.a }
-}
-
-priv fn wgs84_to_cea(lon: f64, lat: f64, c: CeaPrep) -> (f64, f64) {
-    let x = c.x0 + c.a * c.k0 * deg_to_rad(lon - c.lon0)
-    let y = c.y0 + c.a * authalic_q_e(deg_to_rad(lat), c.e2, c.e) / (2.0 * c.k0)
-    (x, y)
-}
-
-priv fn cea_to_wgs84(x: f64, y: f64, c: CeaPrep) -> (f64, f64) {
-    let lon = c.lon0 + rad_to_deg((x - c.x0) / (c.a * c.k0))
-    let q = std.f64.clamp(2.0 * (y - c.y0) * c.k0 / c.a, -c.qp, c.qp)
-    let phi = authalic_q_to_phi(q, c.e2, c.e, c.qp)
-    (lon, rad_to_deg(phi))
-}
-
-// --- Albers Equal Area Conic (`EPSG:5070` + `+proj=aea`) ---
-priv struct AlbersPrep {
-    e2: f64 = 0.0
-    e: f64 = 0.0
-    n: f64 = 0.0
-    c: f64 = 0.0
-    rho0: f64 = 0.0
-    lam0: f64 = 0.0
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    a: f64 = 6_378_137.0
-}
-
-priv fn make_albers_prep(p: AlbersCustom) -> AlbersPrep {
-    let e2 = ellps_e2(p.inv_f)
-    let e = std.f64.sqrt(e2)
-    let phi1 = deg_to_rad(p.lat1)
-    let phi2 = deg_to_rad(p.lat2)
-    let phi0 = deg_to_rad(p.lat0)
-    let lam0 = deg_to_rad(p.lon0)
-    let m1 = conformal_m(phi1, e2)
-    let m2 = conformal_m(phi2, e2)
-    let q1 = authalic_q_e(phi1, e2, e)
-    let q2 = authalic_q_e(phi2, e2, e)
-    let q0 = authalic_q_e(phi0, e2, e)
-    let n = (m1 * m1 - m2 * m2) / (q2 - q1)
-    let cc = m1 * m1 + n * q1
-    let rho0 = p.a * std.f64.sqrt(cc - n * q0) / n
-    AlbersPrep { e2, e, n, c: cc, rho0, lam0, x0: p.x0, y0: p.y0, a: p.a }
-}
-
-priv fn wgs84_to_albers(lon: f64, lat: f64, c: AlbersPrep) -> (f64, f64) {
-    let q = authalic_q_e(deg_to_rad(lat), c.e2, c.e)
-    let rho = c.a * std.f64.sqrt(std.f64.max(c.c - c.n * q, 0.0)) / c.n
-    let theta = c.n * (deg_to_rad(lon) - c.lam0)
-    (c.x0 + rho * std.f64.sin(theta), c.y0 + c.rho0 - rho * std.f64.cos(theta))
-}
-
-priv fn albers_to_wgs84(x: f64, y: f64, c: AlbersPrep) -> (f64, f64) {
-    let dx = x - c.x0
-    let dy = c.rho0 - (y - c.y0)
-    let rho = std.f64.hypot(dx, dy)
-    let theta = std.f64.atan2(dx, dy)
-    let scale = rho * c.n / c.a
-    let q = (c.c - scale * scale) / c.n
-    let lon = c.lam0 + theta / c.n
-    let phi = authalic_q_to_phi(q, c.e2, c.e, authalic_q_e(std.f64.HALF_PI, c.e2, c.e))
-    (rad_to_deg(lon), rad_to_deg(phi))
-}
-
-priv fn preset_epsg_5070() -> AlbersCustom {
-    AlbersCustom {
-        lat1: 29.5
-        lat2: 45.5
-        lat0: 23.0
-        lon0: -96.0
-        x0: 0.0
-        y0: 0.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        epsg: 5070u32
-    }
-}
-
-// --- Lambert Azimuthal Equal Area (`EPSG:3035` + `+proj=laea`) ---
-priv struct LaeaPrep {
-    e2: f64 = 0.0
-    e: f64 = 0.0
-    qp: f64 = 1.0
-    beta0: f64 = 0.0
-    rq: f64 = 0.0
-    d_coeff: f64 = 1.0
-    lat0: f64 = 0.0
-    lon0: f64 = 0.0
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-}
-
-priv fn make_laea_prep(p: LaeaCustom) -> LaeaPrep {
-    let e2 = ellps_e2(p.inv_f)
-    let e = std.f64.sqrt(e2)
-    let phi0 = deg_to_rad(p.lat0)
-    let qp = authalic_q_e(std.f64.HALF_PI, e2, e)
-    let beta0 = std.f64.asin(std.f64.clamp(authalic_q_e(phi0, e2, e) / qp, -1.0, 1.0))
-    let rq = p.a * std.f64.sqrt(qp * 0.5)
-    let d_coeff = p.a * conformal_m(phi0, e2) / (rq * std.f64.cos(beta0))
-    LaeaPrep {
-        e2
-        e
-        qp
-        beta0
-        rq
-        d_coeff
-        lat0: p.lat0
-        lon0: p.lon0
-        x0: p.x0
-        y0: p.y0
-    }
-}
-
-priv fn wgs84_to_laea(lon: f64, lat: f64, c: LaeaPrep) -> (f64, f64) {
-    let beta = std.f64.asin(std.f64.clamp(authalic_q_e(deg_to_rad(lat), c.e2, c.e) / c.qp, -1.0, 1.0))
-    let dlam = deg_to_rad(lon) - deg_to_rad(c.lon0)
-    let denom = 1.0 + std.f64.sin(c.beta0) * std.f64.sin(beta) + std.f64.cos(c.beta0) * std.f64.cos(beta) * std.f64.cos(dlam)
-    let b = c.rq * std.f64.sqrt(2.0 / std.f64.max(denom, 1e-15))
-    let x = c.x0 + (b * c.d_coeff) * std.f64.cos(beta) * std.f64.sin(dlam)
-    let y = c.y0 + (b / c.d_coeff) * (std.f64.cos(c.beta0) * std.f64.sin(beta) - std.f64.sin(c.beta0) * std.f64.cos(beta) * std.f64.cos(dlam))
-    (x, y)
-}
-
-priv fn laea_to_wgs84(x_in: f64, y_in: f64, c: LaeaPrep) -> (f64, f64) {
-    let dx = (x_in - c.x0) / c.d_coeff
-    let dy = (y_in - c.y0) * c.d_coeff
-    let rho = std.f64.hypot(dx, dy)
-    if rho < 1e-12 { return (c.lon0, c.lat0) }
-    let ce = 2.0 * std.f64.asin(std.f64.clamp(rho / (2.0 * c.rq), -1.0, 1.0))
-    let beta = std.f64.asin(std.f64.clamp(
-        std.f64.cos(ce) * std.f64.sin(c.beta0) + (dy * std.f64.sin(ce) * std.f64.cos(c.beta0)) / rho,
-        -1.0,
-        1.0,
-    ))
-    let lon = deg_to_rad(c.lon0) + std.f64.atan2(
-        dx * std.f64.sin(ce),
-        rho * std.f64.cos(c.beta0) * std.f64.cos(ce) - dy * std.f64.sin(c.beta0) * std.f64.sin(ce),
-    )
-    let q = c.qp * std.f64.sin(beta)
-    let phi = authalic_q_to_phi(q, c.e2, c.e, c.qp)
-    (rad_to_deg(lon), rad_to_deg(phi))
-}
-
-priv fn preset_epsg_3035() -> LaeaCustom {
-    LaeaCustom {
-        lat0: 52.0
-        lon0: 10.0
-        x0: 4_321_000.0
-        y0: 3_210_000.0
-        a: GRS80_A
-        inv_f: GRS80_INV_F
-        epsg: 3035u32
-    }
-}
-
-// --- Prepared CRS: hoist projection/datum constants out of per-point transforms ---
-
-@derive(Copy, Eq, Show)
-priv enum PreparedKind {
-    Wgs84
-    Etrs89
-    WebMercator
-    UtmNorth
-    UtmSouth
-    ConusAlbers
-    LaeaEurope
-    Lcc2Sp
-    TmCustom
-    PolarStereo
-    Eqc
-    Cea
-    AlbersCustom
-    LaeaCustom
-}
-
-priv struct PreparedCrs {
-    kind: PreparedKind
-    tm: TmPrep
-    lcc: LccPrep
-    ps: PsPrep
-    eqc: EqcPrep
-    cea: CeaPrep
-    albers: AlbersPrep
-    laea: LaeaPrep
-}
-
-priv fn prepare_crs(kind: CrsKind) -> PreparedCrs {
-    let tm = TmPrep {}
-    let lcc = LccPrep {}
-    let ps = PsPrep {}
-    let eqc = EqcPrep {}
-    let cea = CeaPrep {}
-    let albers = AlbersPrep {}
-    let laea = LaeaPrep {}
-    let pkind = PreparedKind.Wgs84
-    match kind {
-        .Wgs84 => { pkind = .Wgs84 }
-        .Etrs89 => { pkind = .Etrs89 }
-        .WebMercator => { pkind = .WebMercator }
-        .UtmNorth { zone } => {
-            let lon0 = ((zone.to_i64() - 1) * 6 - 180 + 3).to_f64()
-            tm = make_tm_prep(0.0, lon0, 0.9996, 500_000.0, 0.0, WGS84_A, WGS84_INV_F, 1.0, DatumShift.none())
-            pkind = .UtmNorth
-        }
-        .UtmSouth { zone } => {
-            let lon0 = ((zone.to_i64() - 1) * 6 - 180 + 3).to_f64()
-            tm = make_tm_prep(0.0, lon0, 0.9996, 500_000.0, 10_000_000.0, WGS84_A, WGS84_INV_F, 1.0, DatumShift.none())
-            pkind = .UtmSouth
-        }
-        .ConusAlbers => {
-            albers = make_albers_prep(preset_epsg_5070())
-            pkind = .ConusAlbers
-        }
-        .LaeaEurope => {
-            laea = make_laea_prep(preset_epsg_3035())
-            pkind = .LaeaEurope
-        }
-        .Lcc2Sp(p) => {
-            lcc = make_lcc_prep(p)
-            pkind = .Lcc2Sp
-        }
-        .TmCustom(p) => {
-            tm = make_tm_prep_custom(p)
-            pkind = .TmCustom
-        }
-        .PolarStereo(p) => {
-            ps = make_ps_prep(p)
-            pkind = .PolarStereo
-        }
-        .Eqc(p) => {
-            eqc = make_eqc_prep(p)
-            pkind = .Eqc
-        }
-        .Cea(p) => {
-            cea = make_cea_prep(p)
-            pkind = .Cea
-        }
-        .AlbersCustom(p) => {
-            albers = make_albers_prep(p)
-            pkind = .AlbersCustom
-        }
-        .LaeaCustom(p) => {
-            laea = make_laea_prep(p)
-            pkind = .LaeaCustom
-        }
-    }
-    PreparedCrs { kind: pkind, tm, lcc, ps, eqc, cea, albers, laea }
-}
-
-priv fn transform_point_prepared(p: Point, src: PreparedCrs, dst: PreparedCrs) -> Point {
-    if src.kind == dst.kind { return p }
-    let src_geog = (src.kind is .Wgs84) || (src.kind is .Etrs89)
-    let dst_geog = (dst.kind is .Wgs84) || (dst.kind is .Etrs89)
-    if src_geog && dst_geog { return p }
-    let (wlon, wlat): (f64, f64) = match src.kind {
-        .Wgs84 | .Etrs89 => (p.x, p.y)
-        .WebMercator => from_3857_to_wgs84(p.x, p.y)
-        .UtmNorth | .UtmSouth => tm_to_geodetic(p.x, p.y, src.tm)
-        .ConusAlbers | .AlbersCustom => albers_to_wgs84(p.x, p.y, src.albers)
-        .LaeaEurope | .LaeaCustom => laea_to_wgs84(p.x, p.y, src.laea)
-        .Lcc2Sp => lcc2sp_to_wgs84(p.x, p.y, src.lcc)
-        .TmCustom => tm_custom_to_wgs84(p.x, p.y, src.tm)
-        .PolarStereo => polar_stereo_to_wgs84(p.x, p.y, src.ps)
-        .Eqc => eqc_to_wgs84(p.x, p.y, src.eqc)
-        .Cea => cea_to_wgs84(p.x, p.y, src.cea)
-    }
-    let (ox, oy): (f64, f64) = match dst.kind {
-        .Wgs84 | .Etrs89 => (wlon, wlat)
-        .WebMercator => wgs84_to_3857(wlon, wlat)
-        .UtmNorth | .UtmSouth => geodetic_to_tm(wlon, wlat, dst.tm)
-        .ConusAlbers | .AlbersCustom => wgs84_to_albers(wlon, wlat, dst.albers)
-        .LaeaEurope | .LaeaCustom => wgs84_to_laea(wlon, wlat, dst.laea)
-        .Lcc2Sp => wgs84_to_lcc2sp(wlon, wlat, dst.lcc)
-        .TmCustom => wgs84_to_tm_custom(wlon, wlat, dst.tm)
-        .PolarStereo => wgs84_to_polar_stereo(wlon, wlat, dst.ps)
-        .Eqc => wgs84_to_eqc(wlon, wlat, dst.eqc)
-        .Cea => wgs84_to_cea(wlon, wlat, dst.cea)
-    }
-    Point { x: ox, y: oy, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
-}
-
-/// Transform a single `Point` between two supported CRS definitions via WGS84 pivot,
-/// preserving `z`, `has_z`, `m`, and `has_m`!
-pub fn transform_point(p: Point, src: CrsKind, dst: CrsKind) -> Point {
-    if src == dst { return p }
-    transform_point_prepared(p, prepare_crs(src), prepare_crs(dst))
-}
-
-priv fn transform_pts(pts: [Point], src: PreparedCrs, dst: PreparedCrs) -> Vec<Point> {
+priv fn transform_pts_tf(pts: [Point], tf: CrsTransform) -> Vec<Point> {
     let out: Vec<Point> = Vec.with_capacity(pts.len())
-    for p in pts { out.push(transform_point_prepared(p, src, dst)) }
+    for p in pts { out.push(tf.transform_point(p)) }
     out
 }
 
-priv fn transform_poly(poly: PolygonData, src: PreparedCrs, dst: PreparedCrs) -> PolygonData {
-    let ext = transform_pts(poly.exterior.view_of(), src, dst)
+priv fn transform_poly_tf(poly: PolygonData, tf: CrsTransform) -> PolygonData {
+    let ext = transform_pts_tf(poly.exterior.view_of(), tf)
     let holes: Vec<Vec<Point>> = Vec.with_capacity(poly.holes.len())
-    for h in poly.holes { holes.push(transform_pts(h.view_of(), src, dst)) }
+    for h in poly.holes { holes.push(transform_pts_tf(h.view_of(), tf)) }
     PolygonData { exterior: move ext, holes: move holes }
 }
 
-priv fn transform_geom(g: Geometry, src: PreparedCrs, dst: PreparedCrs) -> Geometry {
+/// Transform any `Geometry` (including 3D/M coordinates and `GeometryCollection`) using a prepared `CrsTransform`.
+pub fn CrsTransform.transform_geometry(tf: CrsTransform, g: Geometry) -> Geometry {
     match g {
-        .Point(p) => .Point(transform_point_prepared(p, src, dst))
-        .LineString(pts) => .LineString(transform_pts(pts.view_of(), src, dst))
-        .Polygon(poly) => .Polygon(transform_poly(poly, src, dst))
-        .MultiPoint(pts) => .MultiPoint(transform_pts(pts.view_of(), src, dst))
+        .Point(p) => .Point(tf.transform_point(p))
+        .LineString(pts) => .LineString(transform_pts_tf(pts.view_of(), tf))
+        .Polygon(poly) => .Polygon(transform_poly_tf(poly, tf))
+        .MultiPoint(pts) => .MultiPoint(transform_pts_tf(pts.view_of(), tf))
         .MultiLineString(lines) => {
             let out: Vec<Vec<Point>> = Vec.with_capacity(lines.len())
-            for l in lines { out.push(transform_pts(l.view_of(), src, dst)) }
+            for l in lines { out.push(transform_pts_tf(l.view_of(), tf)) }
             .MultiLineString(move out)
         }
         .MultiPolygon(polys) => {
             let out: Vec<PolygonData> = Vec.with_capacity(polys.len())
-            for p in polys { out.push(transform_poly(p, src, dst)) }
+            for p in polys { out.push(transform_poly_tf(p, tf)) }
             .MultiPolygon(move out)
         }
         .GeometryCollection(geoms) => {
             let out: Vec<Geometry> = Vec.with_capacity(geoms.len())
-            for child in geoms { out.push(transform_geom(child, src, dst)) }
+            for child in geoms { out.push(tf.transform_geometry(child)) }
             .GeometryCollection(move out)
         }
     }
 }
 
+/// Transform a single `Point` between two parsed CRS definitions (`always_xy = true`),
+/// preserving `z`, `has_z`, `m`, and `has_m`.
+/// For hot loops, prefer constructing `CrsTransform.new(src, dst)` once outside the loop.
+pub fn transform_point(p: Point, src: CrsKind, dst: CrsKind) -> Point {
+    if CrsKind.equivalent(src, dst) { return p }
+    let tf = CrsTransform.new(src, dst)
+    tf.transform_point(p)
+}
+
 /// Reproject any `Geometry` from `src_crs` to `dst_crs` (`ST_Transform(geom, src, dst)`),
 /// always using GIS lon/lat (X/Y) axis order and preserving Z/M dimensions.
 pub fn st_transform(g: Geometry, src_crs: str, dst_crs: str) -> Geometry fails { Error } {
-    let src = CrsKind.parse(src_crs)?
-    let dst = CrsKind.parse(dst_crs)?
-    if src == dst { return g.clone() }
-    transform_geom(g, prepare_crs(src), prepare_crs(dst))
-}
-
-priv fn is_traditional_latlon_crs(raw: str, parsed: CrsKind) -> bool {
-    let u = upper_ascii_crs(raw.trim())
-    if parsed is .Wgs84 {
-        // OGC:CRS84 is always lon/lat; EPSG:4326 / 4269 are traditionally lat/lon when always_xy = false.
-        return u == "EPSG:4326" || u == "4326" || u == "EPSG:4269" || u == "4269"
-    }
-    if parsed is .Etrs89 {
-        return u == "EPSG:4258" || u == "4258"
-    }
-    false
+    st_transform_xy(g, src_crs, dst_crs, true)?
 }
 
 /// Reproject any `Geometry` with explicit `always_xy` axis-order control (`ST_Transform(geom, src, dst, always_xy)`).
 pub fn st_transform_xy(g: Geometry, src_crs: str, dst_crs: str, always_xy: bool) -> Geometry fails { Error } {
-    if always_xy {
-        return st_transform(g, src_crs, dst_crs)?
+    let tf = CrsTransform.from_specs_xy(src_crs, dst_crs, always_xy)?
+    if terrio_crs.Crs.equivalent(tf.inner.src, tf.inner.dst)
+        && (always_xy || tf.inner.src.north_east_axes == tf.inner.dst.north_east_axes)
+    {
+        return g.clone()
     }
-    let src = CrsKind.parse(src_crs)?
-    let dst = CrsKind.parse(dst_crs)?
-    let flip_in = is_traditional_latlon_crs(src_crs, src)
-    let flip_out = is_traditional_latlon_crs(dst_crs, dst)
-    let work = if flip_in { st_flip_coordinates(g) } else { g.clone() }
-    let out = st_transform(work, src_crs, dst_crs)?
-    if flip_out { st_flip_coordinates(out) } else { out }
+    tf.transform_geometry(g)
 }

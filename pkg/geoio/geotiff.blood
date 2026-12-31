@@ -1736,6 +1736,8 @@ pub fn warp_geotiff_ranged(
     let eff_dst_crs = if !options.dst_crs.is_empty() { options.dst_crs.clone() } else { eff_src_crs.clone() }
     let src_kind = try { geo.CrsKind.parse(eff_src_crs)? } catch { e => fail .Geo(e) }
     let dst_kind = try { geo.CrsKind.parse(eff_dst_crs)? } catch { e => fail .Geo(e) }
+    let fwd_tf = geo.CrsTransform.new(src_kind, dst_kind)
+    let inv_tf = geo.CrsTransform.new(dst_kind, src_kind)
     let dst_epsg = dst_kind.epsg_code().to_i32()
 
     // 1. Determine destination extent (either explicit `target_extent` or sampled perimeter forward-transform).
@@ -1849,7 +1851,7 @@ pub fn warp_geotiff_ranged(
         for px in 0..=probe_steps {
             let tx = px.to_f64() / probe_steps.to_f64()
             let wx = dst_origin_x + tx * (dst_w.to_f64() * dst_pw)
-            let sp = geo.transform_point(geo.Point { x: wx, y: wy }, dst_kind, src_kind)
+            let sp = inv_tf.transform_point(geo.Point { x: wx, y: wy })
             if !std.f64.is_finite(sp.x) || !std.f64.is_finite(sp.y) { continue }
             let gx = (sp.x - m.origin_x) / m.pixel_w
             let gy = (sp.y - m.origin_y) / m.pixel_h
@@ -1876,7 +1878,7 @@ pub fn warp_geotiff_ranged(
         for spx in 0..=src_probe {
             let fx = (spx.to_f64() / src_probe.to_f64()) * m.width.to_f64()
             let swx = m.origin_x + fx * m.pixel_w
-            let dp = geo.transform_point(geo.Point { x: swx, y: swy }, src_kind, dst_kind)
+            let dp = fwd_tf.transform_point(geo.Point { x: swx, y: swy })
             if std.f64.is_finite(dp.x) && std.f64.is_finite(dp.y) && dst_extent.contains_point(dp) {
                 if !has_overlap {
                     sx_min_f = fx
@@ -1934,7 +1936,7 @@ pub fn warp_geotiff_ranged(
                 let wy = dst_origin_y - (dy.to_f64() + 0.5) * dst_ph_abs
                 for dx in 0..dst_w {
                     let wx = dst_origin_x + (dx.to_f64() + 0.5) * dst_pw
-                    let sp = geo.transform_point(geo.Point { x: wx, y: wy }, dst_kind, src_kind)
+                    let sp = inv_tf.transform_point(geo.Point { x: wx, y: wy })
                     if !std.f64.is_finite(sp.x) || !std.f64.is_finite(sp.y) {
                         for _b in 0..bands { dst_pix.push(fill_val) }
                         continue
@@ -1950,10 +1952,10 @@ pub fn warp_geotiff_ranged(
                     if options.resample is .Average {
                         let hw = dst_pw * 0.5
                         let hh = dst_ph_abs * 0.5
-                        let c0 = geo.transform_point(geo.Point { x: wx - hw, y: wy + hh }, dst_kind, src_kind)
-                        let c1 = geo.transform_point(geo.Point { x: wx + hw, y: wy + hh }, dst_kind, src_kind)
-                        let c2 = geo.transform_point(geo.Point { x: wx - hw, y: wy - hh }, dst_kind, src_kind)
-                        let c3 = geo.transform_point(geo.Point { x: wx + hw, y: wy - hh }, dst_kind, src_kind)
+                        let c0 = inv_tf.transform_point(geo.Point { x: wx - hw, y: wy + hh })
+                        let c1 = inv_tf.transform_point(geo.Point { x: wx + hw, y: wy + hh })
+                        let c2 = inv_tf.transform_point(geo.Point { x: wx - hw, y: wy - hh })
+                        let c3 = inv_tf.transform_point(geo.Point { x: wx + hw, y: wy - hh })
                         let fx0 = (c0.x - m.origin_x) / m.pixel_w - sx0_f
                         let fx1 = (c1.x - m.origin_x) / m.pixel_w - sx0_f
                         let fx2 = (c2.x - m.origin_x) / m.pixel_w - sx0_f

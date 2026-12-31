@@ -1,10 +1,15 @@
 Package {
     name: "geoio"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio, .Scheduler]
     deps: [
         Dep { name: "s3fifo", source: .Git { url: "https://github.com/adonm/blood-data.git", rev: "f9e7a7e791d8593178ca366cdb0cbf0c7c96db08", path: "pkg/s3fifo" }, caps: [.Clock, .Scheduler] }
-        Dep { name: "geo" }
+        Dep { name: "geo", caps: [.Env, .Fs, .Stdio] }
+        Dep {
+            name: "terrio"
+            source: .Git { url: "https://github.com/opengeos/terrio-blood.git", rev: "221c8c62e8767cf1776a3b6d2412c6b4109d0900", path: "crates/terrio" }
+            caps: [.Env, .Fs, .Stdio]
+        }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "xml", source: .Blood }
     ]
