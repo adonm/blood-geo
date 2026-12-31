@@ -629,8 +629,8 @@ test "geopackage streaming 2048-row batches and direct on-disk read_gpkg_file wr
     assert filt_mem.row_count() == 25
 
     // 2. Direct on-disk `write_gpkg_file`, `list_gpkg_layers_file`, `read_gpkg_batches_file`, and `read_gpkg_file`
-    provide { std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.new_in("/tmp", "blood_geoio_gpkg_")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_geoio_gpkg_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let gpkg_path = std.path.join(tmp.path(), "layers.gpkg")
 

@@ -286,8 +286,8 @@ test "mbtiles roundtrip via bsqlite in memfs with tms y flip" {
 }
 
 test "mbtiles direct on-disk archive handle and file helpers" {
-    provide { std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.new_in("/tmp", "blood_pmtiles_mbt_")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_pmtiles_mbt_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let mbt_path = std.path.join(tmp.path(), "world.mbtiles")
 

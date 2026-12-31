@@ -33,8 +33,8 @@ Lock {
       name: "s3fifo"
       url: "https://github.com/adonm/blood-data.git"
       version: "0.1.0"
-      commit: "f9e7a7e791d8593178ca366cdb0cbf0c7c96db08"
-      hash: "blake3:0f5160946ecdaad8ffc753bc946bd0f063b6d04a42abbc5b6319a13e833fc3dc"
+      commit: "cd78602dd77c1d808399d01530c695f70e57b578"
+      hash: "blake3:1022a73e9db2ddd62c380645db4fd7546c092d11886b8f90adab104c4c48c9a3"
       path: "pkg/s3fifo"
       deps: ["tar", "zip"]
       caps: [.Clock, .Scheduler]
