@@ -1238,9 +1238,19 @@ test "terrio superset: GML, GeoCSV, LAS/LAZ, NetCDF-3, Zarr v3, STAC, and COG mo
     let gjs = write_geojsonseq_bytes(tbl, "cities")?
     assert gjs.len() > 20
 
-    // GeometryCollection rejected cleanly when bridging to 2D terrio
-    let gc = geo.Geometry.GeometryCollection([geo.Geometry.Point(geo.Point { x: 1.0, y: 2.0 })])
-    assert (try geo_to_terrio_geom(gc)).is_err()
+    // GeometryCollection round-trips losslessly through terrio bridge
+    let gc = geo.Geometry.GeometryCollection([
+        geo.Geometry.Point(geo.Point { x: 1.0, y: 2.0 }),
+        geo.Geometry.LineString([geo.Point { x: 0.0, y: 0.0 }, geo.Point { x: 3.0, y: 4.0 }]),
+    ])
+    let tgc = geo_to_terrio_geom(gc)?
+    let gc_rt = terrio_to_geo_geom(tgc)
+    assert gc_rt is .GeometryCollection(parts) && parts.len() == 2
+
+    // Indexed FlatGeobuf R-tree write + bbox query via terrio bridge
+    let fgb_idx = write_terrio_flatgeobuf_indexed_bytes(tbl, "cities", .Some("EPSG:4326"), 2u16)?
+    let fgb_seattle = read_terrio_flatgeobuf_bbox_bytes(fgb_idx.view_of(), "cities", geo.BBox.new(-125.0, 45.0, -120.0, 50.0))?
+    assert fgb_seattle.row_count() == 1
 
     // 3. LAS 1.2 & LAZ point cloud round-trips + 3D PointZ FeatureTable
     let pts: Vec<terrio.LasPoint> = [
@@ -1310,6 +1320,10 @@ test "terrio superset: GML, GeoCSV, LAS/LAZ, NetCDF-3, Zarr v3, STAC, and COG mo
     assert detect_format("scene.tif", cog_bytes.view_of()) == .GeoTiff
     let rt_buf = read_geotiff_buffer_bytes(cog_bytes.view_of())?
     assert rt_buf.width == 2 && rt_buf.height == 2
+    let win_buf = read_geotiff_window_bytes(cog_bytes.view_of(), 1, 0, 1, 2)?
+    assert win_buf.width == 1 && win_buf.height == 2
+    let bbox_buf = read_geotiff_bbox_bytes(cog_bytes.view_of(), geo.BBox.new(1.0, 2.0, 2.0, 4.0))?
+    assert bbox_buf.width == 1 && bbox_buf.height == 2
     let tb = bbox_to_terrio_bounds(geo.BBox.new(0.0, 2.0, 2.0, 4.0))?
     assert terrio_bounds_to_bbox(tb).max_x == 2.0
     let clipped = clip_raster_bounds(mos, geo.BBox.new(0.0, 2.0, 2.0, 4.0))?

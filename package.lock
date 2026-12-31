@@ -59,20 +59,20 @@ Lock {
     }
     LockedDep {
       name: "terrio"
-      url: "https://github.com/opengeos/terrio-blood.git"
+      url: "https://github.com/adonm/terrio-blood.git"
       version: "0.1.0"
-      commit: "221c8c62e8767cf1776a3b6d2412c6b4109d0900"
-      hash: "blake3:9da4fefabbd7ae80876815c581110dd3cd4dcf662358ec8499f65db2d038cf7b"
+      commit: "ba426aa35b0e910284771158ef3929bae3b57054"
+      hash: "blake3:2ee2e567ccfa4055b9ffd1c679efae40b78c5e3dbf22b22b4ba2fcc8b9a2d78d"
       path: "crates/terrio"
       deps: ["cache", "parquet", "snappy", "terrio_crs", "xml"]
       caps: [.Env, .Fs, .Stdio]
     }
     LockedDep {
       name: "terrio_crs"
-      url: "https://github.com/opengeos/terrio-crs-blood.git"
+      url: "https://github.com/adonm/terrio-crs-blood.git"
       version: "0.1.0"
-      commit: "06a02ce4b4e82b21c13fe4cf91a95b651be87859"
-      hash: "blake3:f9362d2e94841e33b2cedacb837d565185d57cf456956afa5e127d4d02c43d27"
+      commit: "b98dd41a703bfcaf146b3d41dccefb4ff4eb1613"
+      hash: "blake3:b4c6355c20dba66053cfc1f2cbb44cd6ebfaebe6fed64720c652e102ad96746b"
       caps: [.Env, .Fs, .Stdio]
     }
     LockedDep {

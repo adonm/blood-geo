@@ -7,7 +7,7 @@ Package {
         Dep { name: "geo", caps: [.Env, .Fs, .Stdio] }
         Dep {
             name: "terrio"
-            source: .Git { url: "https://github.com/opengeos/terrio-blood.git", rev: "221c8c62e8767cf1776a3b6d2412c6b4109d0900", path: "crates/terrio" }
+            source: .Git { url: "https://github.com/adonm/terrio-blood.git", rev: "ba426aa35b0e910284771158ef3929bae3b57054", path: "crates/terrio" }
             caps: [.Env, .Fs, .Stdio]
         }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }

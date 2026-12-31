@@ -64,7 +64,7 @@ priv fn terrio_to_poly(rings: [Vec<terrio.Point2>]) -> geo.PolygonData {
     geo.PolygonData { exterior: move exterior, holes: move holes }
 }
 
-/// Convert a 2D `geo.Geometry` to `terrio.Geometry` (returns `.Unsupported` for `GeometryCollection`).
+/// Convert any 2D `geo.Geometry` (including `GeometryCollection`) to `terrio.Geometry`.
 pub fn geo_to_terrio_geom(g: geo.Geometry) -> terrio.Geometry fails { Error } {
     match g {
         .Point(p) => .Point(pt_to_terrio(p))
@@ -81,14 +81,15 @@ pub fn geo_to_terrio_geom(g: geo.Geometry) -> terrio.Geometry fails { Error } {
             for p in polys { out.push(poly_to_terrio(p)) }
             .MultiPolygon(move out)
         }
-        .GeometryCollection(_) => fail .Unsupported {
-            format: "terrio"
-            message: "GeometryCollection is not supported by terrio 2D geometry model"
+        .GeometryCollection(geoms) => {
+            let out: Vec<terrio.Geometry> = Vec.with_capacity(geoms.len())
+            for child in geoms { out.push(geo_to_terrio_geom(child)?) }
+            .GeometryCollection(move out)
         }
     }
 }
 
-/// Convert a `terrio.Geometry` into a `geo.Geometry`.
+/// Convert any `terrio.Geometry` (including `GeometryCollection`) into a `geo.Geometry`.
 pub fn terrio_to_geo_geom(g: terrio.Geometry) -> geo.Geometry {
     match g {
         .Point(p) => .Point(terrio_to_pt(p))
@@ -104,6 +105,11 @@ pub fn terrio_to_geo_geom(g: terrio.Geometry) -> geo.Geometry {
             let out: Vec<geo.PolygonData> = Vec.with_capacity(polys.len())
             for p in polys { out.push(terrio_to_poly(p.view_of())) }
             .MultiPolygon(move out)
+        }
+        .GeometryCollection(geoms) => {
+            let out: Vec<geo.Geometry> = Vec.with_capacity(geoms.len())
+            for child in geoms { out.push(terrio_to_geo_geom(child)) }
+            .GeometryCollection(move out)
         }
     }
 }
@@ -605,4 +611,49 @@ pub fn parse_stac_items(text: str) -> Vec<terrio.StacItem> fails { Error } {
     terrio.parse_stac_items(text) catch {
         e => fail map_terrio_err("STAC", e)
     }
+}
+
+/// Decode a pixel window from a GeoTIFF/COG byte buffer, decompressing only intersecting blocks.
+pub fn read_geotiff_window_bytes(
+    bytes: [u8],
+    col_off: u64,
+    row_off: u64,
+    width: u64,
+    height: u64,
+) -> terrio.RasterBuffer fails { Error } {
+    terrio.read_geotiff_window_bytes(bytes, col_off, row_off, width, height) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Decode the minimal pixel window intersecting `bbox` from a GeoTIFF/COG byte buffer.
+pub fn read_geotiff_bbox_bytes(bytes: [u8], bbox: geo.BBox) -> terrio.RasterBuffer fails { Error } {
+    let tb = bbox_to_terrio_bounds(bbox)?
+    terrio.read_geotiff_bbox_bytes(bytes, tb) catch {
+        e => fail map_terrio_err("GeoTIFF", e)
+    }
+}
+
+/// Encode a `FeatureTable` as an indexed FlatGeobuf v3 byte buffer with a packed Hilbert R-tree.
+pub fn write_terrio_flatgeobuf_indexed_bytes(
+    table: FeatureTable,
+    layer_name: str,
+    crs_spec: Option<str> = .None,
+    node_size: u16 = 16u16,
+) -> Vec<u8> fails { Error } {
+    let layer = feature_table_to_terrio_layer(table, layer_name, crs_spec)?
+    terrio.to_flatgeobuf_indexed_bytes(layer, node_size)
+}
+
+/// Query a FlatGeobuf v3 byte buffer by bounding box using its packed Hilbert R-tree index.
+pub fn read_terrio_flatgeobuf_bbox_bytes(
+    bytes: [u8],
+    layer_name: str,
+    bbox: geo.BBox,
+) -> FeatureTable fails { Error } {
+    let tb = bbox_to_terrio_bounds(bbox)?
+    let layer = terrio.parse_flatgeobuf_bbox_bytes(bytes, layer_name, tb) catch {
+        e => fail map_terrio_err("FlatGeobuf", e)
+    }
+    terrio_layer_to_feature_table(layer)
 }
