@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Random, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "s3fifo", source: .Git { url: "https://github.com/adonm/blood-data.git", rev: "cd78602dd77c1d808399d01530c695f70e57b578", path: "pkg/s3fifo" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "s3fifo", source: .Git { url: "https://github.com/adonm/blood-data.git", rev: "0d5ee3461178d2ecdbaeb506e9708ef3dc9e1402", path: "pkg/s3fifo" }, caps: [.Clock, .Scheduler] }
         Dep { name: "geo", caps: [.Env, .Fs, .Stdio] }
         Dep {
             name: "terrio"
