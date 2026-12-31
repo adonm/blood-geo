@@ -21,10 +21,10 @@ Composes Blood's geospatial and systems ecosystem:
 
 ## Installation
 
-Add `geoio` to your Blood package (targets Blood `v0.0.25`):
+Add `geoio` to your Blood package (targets Blood `v0.0.28`):
 
 ```sh
-blood pkg add --name geoio --path pkg/geoio github:adonm/blood-geo@v0.3.0 --caps Clock --caps Fs --caps Stdio --caps Scheduler
+blood pkg add --name geoio --path pkg/geoio github:adonm/blood-geo@v0.3.0 --caps Clock --caps Fs --caps Random --caps Stdio --caps Scheduler
 ```
 
 Or add the dependency directly in `package.blood`:
@@ -34,7 +34,7 @@ deps: [
     Dep {
         name: "geoio"
         source: .Git { url: "https://github.com/adonm/blood-geo.git", tag: "v0.3.0", path: "pkg/geoio" }
-        caps: [.Clock, .Fs, .Stdio, .Scheduler]
+        caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler]
     }
 ]
 ```

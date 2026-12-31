@@ -13,7 +13,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (zero `unsafe`, zero FFI, zero 
 
 ## Installation
 
-Add `pmtiles` to your Blood package (targets Blood `v0.0.25`):
+Add `pmtiles` to your Blood package (targets Blood `v0.0.28`):
 
 ```sh
 blood pkg add --name pmtiles --path pkg/pmtiles github:adonm/blood-geo@v0.3.0
@@ -26,7 +26,7 @@ deps: [
     Dep {
         name: "pmtiles"
         source: .Git { url: "https://github.com/adonm/blood-geo.git", tag: "v0.3.0", path: "pkg/pmtiles" }
-        caps: [.Clock, .Fs, .Scheduler, .Stdio]
+        caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
     }
 ]
 ```
