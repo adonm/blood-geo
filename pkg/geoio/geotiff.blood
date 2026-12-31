@@ -407,33 +407,30 @@ pub fn inspect_geotiff_overview_ranged(
 pub fn decompress_tiff_lzw(raw: [u8], expected: u64) -> Vec<u8> fails { Error } {
     let max_out = std.num.max(std.num.min(expected, 16_777_216) * 2, 16_777_216)
     let out: Vec<u8> = Vec.with_capacity(std.num.min(expected, 16_777_216))
-    let prefix: Vec<u16> = Vec.filled(4096, 0xFFFFu16)
-    let suffix: Vec<u8> = Vec.filled(4096, 0u8)
-    let first_byte: Vec<u8> = Vec.filled(4096, 0u8)
-    for i in 0u64..256 {
-        suffix[i] = i.to_u8()
-        first_byte[i] = i.to_u8()
+    let prefix: Vec<u16> = Vec.with_capacity(4096)
+    let suffix: Vec<u8> = Vec.with_capacity(4096)
+    let first_byte: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0u64..4096 {
+        prefix.push(0xFFFFu16)
+        suffix.push(if i < 256 { i.to_u8() } else { 0u8 })
+        first_byte.push(if i < 256 { i.to_u8() } else { 0u8 })
     }
-    let byte_pos: u64 = 0
-    let bit_buf: u64 = 0u64
-    let bit_cnt: u64 = 0u64
+    let bit_pos: u64 = 0
+    let total_bits = raw.len() * 8
     let code_bits: u64 = 9
     let next_code: u64 = 258
     let old_code: u64 = 0xFFFF
     let stack: Vec<u8> = Vec.with_capacity(256)
 
-    while true {
-        // Refill the 64-bit MSB-first bit buffer, then extract one `code_bits`-wide code.
-        while bit_cnt < code_bits && byte_pos < raw.len() {
-            bit_buf = (bit_buf << 8) | raw[byte_pos].to_u64()
-            bit_cnt += 8
-            byte_pos += 1
+    while bit_pos + code_bits <= total_bits {
+        // Read MSB-first `code_bits`-bit code.
+        let code: u64 = 0
+        for _k in 0..code_bits {
+            let byte_i = bit_pos / 8
+            let bit_in_byte = 7 - (bit_pos % 8)
+            code = (code << 1) | ((raw[byte_i] >> bit_in_byte.to_u8()) & 1u8).to_u64()
+            bit_pos += 1
         }
-        if bit_cnt < code_bits { break }
-        let shift = bit_cnt - code_bits
-        let mask = (1u64 << code_bits) - 1u64
-        let code = (bit_buf >> shift) & mask
-        bit_cnt = shift
         if code == 257 { break } // EOI
         if code == 256 {
             // Clear code: reset dictionary
@@ -545,125 +542,37 @@ priv fn decode_sample_f64(buf: [u8], off: u64, bps: u64, sample_fmt: u16) -> f64
     0.0
 }
 
-/// Decode a contiguous tile row span of `count` pixels (each `col_stride` bytes apart) into `out`,
-/// hoisting the `(bits_per_sample, sample_format)` dispatch outside the pixel/band loops.
-priv fn decode_tile_span_f64(
-    raw: [u8],
-    first_off: u64,
-    col_stride: u64,
+/// Undo TIFF Predictor 2 (horizontal differencing) in one decoded tile/strip.
+/// Each integer sample after the first in a row stores the difference from the
+/// previous sample of the same band, modulo 2^bits_per_sample. Samples are
+/// little-endian, matching `decode_sample_f64`. Predictor 2 is defined for
+/// integer samples; floating-point data uses Predictor 3 instead.
+priv fn apply_predictor2(
+    mut raw: Vec<u8>,
+    tile_width: u64,
+    tile_height: u64,
+    bands: u64,
     sample_bytes: u64,
-    count: u64,
-    bands_out: u64,
-    src_band: u64,
-    bps: u64,
-    sample_fmt: u16,
-    mut out: Vec<f64>,
-    dst_start: u64,
-    dst_pix_stride: u64,
 ) {
-    let rlen = raw.len()
-    let band_off = src_band * sample_bytes
-    if bps == 8u64 {
-        if sample_fmt == 2u16 {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off < rlen { raw[off].to_i8().to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
+    if bands == 0 || sample_bytes == 0 || sample_bytes > 8 { return }
+    let pixel_stride = sample_bytes * bands
+    for ly in 0..tile_height {
+        let row_off = ly * tile_width * pixel_stride
+        for lx in 1..tile_width {
+            for b in 0..bands {
+                let idx = row_off + lx * pixel_stride + b * sample_bytes
+                let prev = idx - pixel_stride
+                if idx + sample_bytes > raw.len() { continue }
+                let cur: u64 = 0
+                let old: u64 = 0
+                for k in 0..sample_bytes {
+                    cur |= raw[idx + k].to_u64() << (k * 8)
+                    old |= raw[prev + k].to_u64() << (k * 8)
                 }
-            }
-        } else {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off < rlen { raw[off].to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        }
-        return
-    }
-    if bps == 16u64 {
-        if sample_fmt == 2u16 {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 2 <= rlen { le_i16(raw, off).to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        } else {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 2 <= rlen { le_u16(raw, off).to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        }
-        return
-    }
-    if bps == 32u64 {
-        if sample_fmt == 3u16 {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 4 <= rlen { le_f32(raw, off).to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        } else if sample_fmt == 2u16 {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 4 <= rlen { le_i32(raw, off).to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        } else {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 4 <= rlen { le_u32(raw, off).to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        }
-        return
-    }
-    if bps == 64u64 {
-        if sample_fmt == 3u16 {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 8 <= rlen { le_f64(raw, off) } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        } else if sample_fmt == 1u16 {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 8 <= rlen { le_u64(raw, off).to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
-                }
-            }
-        } else {
-            for i in 0..count {
-                let p = first_off + i * col_stride + band_off
-                for b in 0..bands_out {
-                    let off = p + b * sample_bytes
-                    let v = if off + 8 <= rlen { le_i64(raw, off).to_f64() } else { 0.0 }
-                    out[dst_start + i * dst_pix_stride + b] = v
+                let mask = if sample_bytes >= 8 { u64.MAX } else { (1u64 << (sample_bytes * 8)) - 1 }
+                let value = cur.wrapping_add(old) & mask
+                for k in 0..sample_bytes {
+                    raw[idx + k] = ((value >> (k * 8)) & 0xFFu64).to_u8()
                 }
             }
         }
@@ -759,19 +668,7 @@ pub fn read_geotiff_ranged_ext(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 && sample_bytes == 1 {
-            for ly in 0..m.tile_height {
-                let row_off = ly * m.tile_width * m.bands
-                for lx in 1..m.tile_width {
-                    for b in 0..m.bands {
-                        let idx = row_off + lx * m.bands + b
-                        if idx < raw.len() && idx >= m.bands {
-                            raw[idx] = ((raw[idx].to_u16() + raw[idx - m.bands].to_u16()) & 0xFFu16).to_u8()
-                        }
-                    }
-                }
-            }
-        }
+        if m.predictor == 2u16 && m.sample_format != 3u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let px_max = std.num.min(m.tile_width, m.width - px_base)
@@ -928,44 +825,21 @@ pub fn read_geotiff_window_f64(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 && sample_bytes == 1 {
-            for ly in 0..m.tile_height {
-                let row_off = ly * m.tile_width * m.bands
-                for lx in 1..m.tile_width {
-                    for b in 0..m.bands {
-                        let idx = row_off + lx * m.bands + b
-                        if idx < raw.len() && idx >= m.bands {
-                            raw[idx] = ((raw[idx].to_u16() + raw[idx - m.bands].to_u16()) & 0xFFu16).to_u8()
-                        }
-                    }
-                }
-            }
-        }
+        if m.predictor == 2u16 && m.sample_format != 3u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let gx_lo = std.num.max(px_base, x0)
         let gx_hi = std.num.min(px_base + m.tile_width, x1)
         let gy_lo = std.num.max(py_base, y0)
         let gy_hi = std.num.min(py_base + m.tile_height, y1)
-        let span_count = gx_hi - gx_lo
         for gy in gy_lo..gy_hi {
             let ly = gy - py_base
-            let first_off = (ly * m.tile_width + (gx_lo - px_base)) * pixel_stride
-            let dst_start = (gy - y0) * eff_w + (gx_lo - x0)
-            decode_tile_span_f64(
-                raw.view_of(),
-                first_off,
-                pixel_stride,
-                sample_bytes,
-                span_count,
-                1u64,
-                band_idx,
-                m.bits_per_sample,
-                m.sample_format,
-                mut out,
-                dst_start,
-                1u64,
-            )
+            let dst_row = (gy - y0) * eff_w
+            for gx in gx_lo..gx_hi {
+                let lx = gx - px_base
+                let pix_off = (ly * m.tile_width + lx) * pixel_stride + band_idx * sample_bytes
+                out[dst_row + (gx - x0)] = decode_sample_f64(raw.view_of(), pix_off, m.bits_per_sample, m.sample_format)
+            }
         }
     }
     (m, out)
@@ -1035,44 +909,29 @@ pub fn read_geotiff_window_multiband_f64(
     for ri in 0..payloads.len() {
         let (tx, ty) = req_coords[ri]
         let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
-        if m.predictor == 2u16 && sample_bytes == 1 {
-            for ly in 0..m.tile_height {
-                let row_off = ly * m.tile_width * m.bands
-                for lx in 1..m.tile_width {
-                    for b in 0..m.bands {
-                        let idx = row_off + lx * m.bands + b
-                        if idx < raw.len() && idx >= m.bands {
-                            raw[idx] = ((raw[idx].to_u16() + raw[idx - m.bands].to_u16()) & 0xFFu16).to_u8()
-                        }
-                    }
-                }
-            }
-        }
+        if m.predictor == 2u16 && m.sample_format != 3u16 { apply_predictor2(mut raw, m.tile_width, m.tile_height, m.bands, sample_bytes) }
         let px_base = tx * m.tile_width
         let py_base = ty * m.tile_height
         let gx_lo = std.num.max(px_base, x0)
         let gx_hi = std.num.min(px_base + m.tile_width, x1)
         let gy_lo = std.num.max(py_base, y0)
         let gy_hi = std.num.min(py_base + m.tile_height, y1)
-        let span_count = gx_hi - gx_lo
         for gy in gy_lo..gy_hi {
             let ly = gy - py_base
-            let first_off = (ly * m.tile_width + (gx_lo - px_base)) * pixel_stride
-            let dst_start = ((gy - y0) * eff_w + (gx_lo - x0)) * m.bands
-            decode_tile_span_f64(
-                raw.view_of(),
-                first_off,
-                pixel_stride,
-                sample_bytes,
-                span_count,
-                m.bands,
-                0u64,
-                m.bits_per_sample,
-                m.sample_format,
-                mut out,
-                dst_start,
-                m.bands,
-            )
+            let dst_row = (gy - y0) * eff_w
+            for gx in gx_lo..gx_hi {
+                let lx = gx - px_base
+                let pix_off = (ly * m.tile_width + lx) * pixel_stride
+                let dst_pix = (dst_row + (gx - x0)) * m.bands
+                for b in 0..m.bands {
+                    out[dst_pix + b] = decode_sample_f64(
+                        raw.view_of(),
+                        pix_off + b * sample_bytes,
+                        m.bits_per_sample,
+                        m.sample_format,
+                    )
+                }
+            }
         }
     }
     (m, out)

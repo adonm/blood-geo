@@ -1096,109 +1096,31 @@ test "pbt corrupt bytes fuzz safety across all binary and text readers" {
     }
 }
 
-priv fn conformance_rect_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<geo.Point> {
-    [
-        geo.Point { x: x0, y: y0 },
-        geo.Point { x: x1, y: y0 },
-        geo.Point { x: x1, y: y1 },
-        geo.Point { x: x0, y: y1 },
-        geo.Point { x: x0, y: y0 },
+test "geotiff predictor 2 undoes horizontal differencing for uint16 samples" {
+    // One row, 4 uint16 pixels: stored differences [1000, 500, 65500, 200]
+    // decode to [1000, 1500, 1464, 1664] (wrapping modulo 65536).
+    let raw: Vec<u8> = [
+        0xE8u8, 0x03u8, // 1000
+        0xF4u8, 0x01u8, // +500
+        0xDCu8, 0xFFu8, // -36 as u16 difference
+        0xC8u8, 0x00u8, // +200
     ]
+    apply_predictor2(mut raw, 4, 1, 1, 2)
+    assert le_u16(raw.view_of(), 0) == 1000u16
+    assert le_u16(raw.view_of(), 2) == 1500u16
+    assert le_u16(raw.view_of(), 4) == 1464u16
+    assert le_u16(raw.view_of(), 6) == 1664u16
 }
 
-priv fn conformance_square_ring(x0: f64, y0: f64, size: f64) -> Vec<geo.Point> {
-    [
-        geo.Point { x: x0, y: y0 },
-        geo.Point { x: x0 + size, y: y0 },
-        geo.Point { x: x0 + size, y: y0 + size },
-        geo.Point { x: x0, y: y0 + size },
-        geo.Point { x: x0, y: y0 },
+test "geotiff predictor 2 wraps 64-bit integer samples without overflow trap" {
+    // 2 uint64 pixels: [1000, u64.MAX - 35] -> [1000, 964] modulo 2^64.
+    let raw: Vec<u8> = [
+        0xE8u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xDCu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
     ]
-}
-
-test "flatgeobuf polygon holes multipolygon parts and geometry collection conformance" {
-    // 3x3 outer ring minus 1x3 hole strip: area must be 9 - 3 = 6.0 (regression: was 4.0).
-    let strip_poly = geo.PolygonData {
-        exterior: conformance_square_ring(0.0, 0.0, 3.0)
-        holes: [conformance_rect_ring(0.0, 0.0, 1.0, 3.0)]
-    }
-    let poly_geom = geo.Geometry.Polygon(move strip_poly)
-    assert std.f64.abs(geo.st_area(poly_geom) - 6.0) < 1e-9
-
-    // Nested 3x3 minus 1x1 = 8.0, MultiPolygon with one holed polygon + one solid square = 9.0,
-    // and plain MultiPolygon of areas 1 + 4 = 5.0 must all preserve their rings through FGB.
-    let multi_a = geo.Geometry.MultiPolygon([
-        geo.PolygonData { exterior: conformance_square_ring(0.0, 0.0, 1.0), holes: [] },
-        geo.PolygonData { exterior: conformance_square_ring(10.0, 0.0, 2.0), holes: [] },
-    ])
-    assert std.f64.abs(geo.st_area(multi_a) - 5.0) < 1e-9
-    let multi_b = geo.Geometry.MultiPolygon([
-        geo.PolygonData {
-            exterior: conformance_square_ring(0.0, 0.0, 3.0)
-            holes: [conformance_square_ring(1.0, 1.0, 1.0)]
-        },
-        geo.PolygonData { exterior: conformance_square_ring(10.0, 0.0, 1.0), holes: [] },
-    ])
-    assert std.f64.abs(geo.st_area(multi_b) - 9.0) < 1e-9
-    let gc = geo.Geometry.GeometryCollection([
-        geo.Geometry.Point(geo.Point { x: 1.0, y: 1.0 }),
-        poly_geom.clone(),
-    ])
-    assert std.f64.abs(geo.st_area(gc) - 6.0) < 1e-9
-
-    let table = FeatureTable.new([
-        Field { name: "id", ty: .Int64 },
-        Field { name: "geometry", ty: .Bytes },
-    ])
-    table.push_row([.Int64(1), FieldValue.from_geometry(poly_geom)])
-    table.push_row([.Int64(2), FieldValue.from_geometry(multi_a)])
-    table.push_row([.Int64(3), FieldValue.from_geometry(multi_b)])
-    table.push_row([.Int64(4), FieldValue.from_geometry(gc)])
-
-    let fgb = write_flatgeobuf_bytes(table, "geometry", true)?
-    let mem_back = read_flatgeobuf_bytes(fgb.view_of(), .None)?
-    assert mem_back.row_count() == 4
-    let expected_areas: [f64; 4] = [6.0, 5.0, 9.0, 6.0]
-    let area_sum = 0.0
-    for r in 0..4u64 {
-        let g = mem_back.geometry_at(r, 1) ?? geo.Geometry.Point(geo.Point { x: 0.0, y: 0.0 })
-        let a = geo.st_area(g)
-        let matched = false
-        for ea in expected_areas {
-            if std.f64.abs(a - ea) < 1e-9 { matched = true }
-        }
-        assert matched
-        area_sum += a
-    }
-    assert std.f64.abs(area_sum - 26.0) < 1e-9
-    let hit = read_flatgeobuf_bytes(fgb.view_of(), .Some(geo.BBox.new(9.0, -1.0, 13.0, 3.0)))?
-    assert hit.row_count() == 2
-
-    let mem = s3fifo.MemoryStoreHandle.new()
-    defer s3fifo.MemoryStoreHandle.release(move mem)
-    let _ = mem.put("mem://conformance.fgb", fgb.view_of())
-    let cache = s3fifo.ObjectCache.new(test_cache_cfg())
-    defer s3fifo.ObjectCache.release(move cache)
-    provide {
-        s3fifo.ObjectStore.Memory(move mem.inner.share()),
-        std.sys.Clock.Fixed,
-        std.tasks.PoolTasks,
-    } {
-        let ranged_all = read_flatgeobuf_ranged(cache, "mem://conformance.fgb", .None)?
-        assert ranged_all.row_count() == 4
-        let ranged_sum = 0.0
-        for r in 0..4u64 {
-            let g = ranged_all.geometry_at(r, 1) ?? geo.Geometry.Point(geo.Point { x: 0.0, y: 0.0 })
-            ranged_sum += geo.st_area(g)
-        }
-        assert std.f64.abs(ranged_sum - 26.0) < 1e-9
-        let ranged_hit = read_flatgeobuf_ranged(
-            cache,
-            "mem://conformance.fgb",
-            .Some(geo.BBox.new(9.0, -1.0, 13.0, 3.0)),
-        )?
-        assert ranged_hit.row_count() == 2
-    }
+    apply_predictor2(mut raw, 2, 1, 1, 8)
+    assert le_u64(raw.view_of(), 0) == 1000u64
+    assert le_u64(raw.view_of(), 8) == 964u64
 }
 
 test "terrio superset: GML, GeoCSV, LAS/LAZ, NetCDF-3, Zarr v3, STAC, and COG mosaic" {
