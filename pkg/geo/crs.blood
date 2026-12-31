@@ -207,6 +207,11 @@ pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
     if norm.is_empty() {
         fail .Unsupported { message: "empty CRS specification" }
     }
+    if parse_epsg_spec_code(norm) is .Some(code) {
+        if from_epsg_fast_ext(code) is .Some(fast) {
+            return CrsKind { inner: move fast }
+        }
+    }
     let primary = try terrio_crs.Crs.parse(norm)
     match primary {
         .Ok(c) => CrsKind { inner: move c }
@@ -224,9 +229,99 @@ pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
     }
 }
 
+/// Fast-path construction for common national/regional EPSG codes not yet in `terrio_crs`'s
+/// built-in fast table, avoiding repeated 2.9 MB embedded catalog zstd decompression in tight loops.
+priv fn fast_geog_grs80(code: u32, name: str, datum_code: u32, op_name: str) -> Option<terrio_crs.Crs> {
+    if (try terrio_crs.Crs.from_proj("+proj=longlat +ellps=GRS80")).ok() is .Some(c) {
+        return .Some(terrio_crs.Crs {
+            name: name.clone(), epsg: .Some(code), datum_code, geog_code: code,
+            north_east_axes: true, ops: [terrio_crs.datum.DatumOp.identity(op_name)], ..c
+        })
+    }
+    .None
+}
+
+priv fn fast_proj_grs80(
+    code: u32,
+    name: str,
+    proj: str,
+    datum_code: u32,
+    geog_code: u32,
+    op_name: str,
+) -> Option<terrio_crs.Crs> {
+    if (try terrio_crs.Crs.from_proj(proj)).ok() is .Some(c) {
+        return .Some(terrio_crs.Crs {
+            name: name.clone(), epsg: .Some(code), datum_code, geog_code,
+            ops: [terrio_crs.datum.DatumOp.identity(op_name)], ..c
+        })
+    }
+    .None
+}
+
+priv fn fast_nad27_utm(code: u32, z: u32) -> Option<terrio_crs.Crs> {
+    if (try terrio_crs.Crs.from_proj("+proj=utm +zone=$z +a=6378206.4 +rf=294.9786982138982 +units=m")).ok() is .Some(c) {
+        let h_west = terrio_crs.datum.Helmert.from_towgs84(-8.0, 159.0, 175.0, 0.0, 0.0, 0.0, 0.0)
+        let op_west = terrio_crs.datum.DatumOp {
+            name: "NAD27 to WGS 84 (6)", bounds: [-124.79, 25.83, -89.64, 49.05], accuracy: 7.0, keeps_height: true,
+            ..terrio_crs.datum.DatumOp.from_towgs84(c.ell, h_west)
+        }
+        let h_conus = terrio_crs.datum.Helmert.from_towgs84(-8.0, 160.0, 176.0, 0.0, 0.0, 0.0, 0.0)
+        let op_conus = terrio_crs.datum.DatumOp {
+            name: "NAD27 to WGS 84 (4)", bounds: [-124.79, 24.41, -66.91, 49.38], accuracy: 10.0, keeps_height: true,
+            ..terrio_crs.datum.DatumOp.from_towgs84(c.ell, h_conus)
+        }
+        return .Some(terrio_crs.Crs {
+            name: "NAD27 / UTM zone ${z}N", epsg: .Some(code), datum_code: 6267u32, geog_code: 4267u32,
+            ops: [op_west, op_conus], ..c
+        })
+    }
+    .None
+}
+
+priv fn from_epsg_fast_ext(code: u32) -> Option<terrio_crs.Crs> {
+    if code == 4269u32 { return fast_geog_grs80(4269u32, "NAD83", 6269u32, "NAD83 to WGS 84 (1)") }
+    if code == 4258u32 { return fast_geog_grs80(4258u32, "ETRS89", 6258u32, "ETRS89 to WGS 84 (1)") }
+    if code == 7844u32 { return fast_geog_grs80(7844u32, "GDA2020", 1168u32, "GDA2020 to WGS 84 (2)") }
+    if code >= 26901u32 && code <= 26923u32 {
+        let z = code - 26900u32
+        return fast_proj_grs80(code, "NAD83 / UTM zone ${z}N", "+proj=utm +zone=$z +ellps=GRS80 +units=m", 6269u32, 4269u32, "NAD83 to WGS 84 (1)")
+    }
+    if code >= 25828u32 && code <= 25838u32 {
+        let z = code - 25800u32
+        return fast_proj_grs80(code, "ETRS89 / UTM zone ${z}N", "+proj=utm +zone=$z +ellps=GRS80 +units=m", 6258u32, 4258u32, "ETRS89 to WGS 84 (1)")
+    }
+    if code >= 7846u32 && code <= 7859u32 {
+        let z = code - 7800u32
+        return fast_proj_grs80(code, "GDA2020 / MGA zone $z", "+proj=utm +zone=$z +south +ellps=GRS80 +units=m", 1168u32, 7844u32, "GDA2020 to WGS 84 (2)")
+    }
+    if code == 2193u32 {
+        return fast_proj_grs80(2193u32, "NZGD2000 / New Zealand Transverse Mercator 2000", "+proj=tmerc +lat_0=0 +lon_0=173 +k=0.9996 +x_0=1600000 +y_0=10000000 +ellps=GRS80 +units=m", 6167u32, 4167u32, "NZGD2000 to WGS 84 (1)")
+    }
+    if code == 3035u32 {
+        return fast_proj_grs80(3035u32, "ETRS89-extended / LAEA Europe", "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m", 6258u32, 4258u32, "ETRS89 to WGS 84 (1)")
+    }
+    if code == 3978u32 {
+        return fast_proj_grs80(3978u32, "NAD83 / Canada Atlas Lambert", "+proj=lcc +lat_0=49 +lon_0=-95 +lat_1=49 +lat_2=77 +x_0=0 +y_0=0 +ellps=GRS80 +units=m", 6269u32, 4269u32, "NAD83 to WGS 84 (1)")
+    }
+    if code >= 26701u32 && code <= 26722u32 {
+        return fast_nad27_utm(code, code - 26700u32)
+    }
+    .None
+}
+
+priv fn parse_epsg_spec_code(norm: str) -> Option<u32> {
+    let u = upper_ascii_crs(norm)
+    if !u.starts_with("EPSG:") { return .None }
+    let v: view str = u[5..]
+    (try std.num.parse_u32(v.to_owned())).ok()
+}
+
 /// Construct a CRS directly from an EPSG code (8,545+ embedded CRSs + 585 compounds).
 pub fn CrsKind.from_epsg(code: u32) -> CrsKind fails { Error } {
     let eff = if code == 900913u32 { 3857u32 } else { code }
+    if from_epsg_fast_ext(eff) is .Some(fast) {
+        return CrsKind { inner: move fast }
+    }
     let c = terrio_crs.Crs.from_epsg(eff) catch {
         e => fail map_crs_err(e)
     }
@@ -325,6 +420,16 @@ pub fn CrsTransform.from_specs_xy(src_crs: str, dst_crs: str, always_xy: bool) -
     let dn = normalize_crs_spec(dst_crs)
     if sn.is_empty() || dn.is_empty() {
         fail .Unsupported { message: "empty CRS specification" }
+    }
+    if parse_epsg_spec_code(sn) is .Some(sc) && from_epsg_fast_ext(sc) is .Some(_) {
+        let src = CrsKind.parse(src_crs)?
+        let dst = CrsKind.parse(dst_crs)?
+        return CrsTransform.with_always_xy(src, dst, always_xy)
+    }
+    if parse_epsg_spec_code(dn) is .Some(dc) && from_epsg_fast_ext(dc) is .Some(_) {
+        let src = CrsKind.parse(src_crs)?
+        let dst = CrsKind.parse(dst_crs)?
+        return CrsTransform.with_always_xy(src, dst, always_xy)
     }
     let opts = terrio_crs.TransformOptions { always_xy, allow_ballpark: true }
     let fast = try terrio_crs.Transform.from_specs_with_options(sn, dn, opts)
