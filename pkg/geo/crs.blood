@@ -104,7 +104,7 @@ pub struct CrsKind {
 }
 
 impl std.Eq for CrsKind {
-    pub fn eq(a: CrsKind, b: CrsKind) -> bool {
+    fn eq(a: CrsKind, b: CrsKind) -> bool {
         terrio_crs.Crs.equivalent(a.inner, b.inner)
     }
 }
