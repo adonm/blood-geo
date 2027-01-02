@@ -1,0 +1,18 @@
+/// `geo_crs`: pure-Blood geodetic & projected CRS transforms (`ST_Transform`),
+/// EPSG/ESRI/IAU catalog and WKT/PROJJSON export backed by `terrio_crs` over `geo`.
+/// Zero `unsafe`, zero FFI, `caps: [.Env, .Fs, .Stdio]`.
+Package {
+    name: "geo_crs"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "geo" }
+        Dep {
+            name: "terrio_crs"
+            source: .Git { url: "https://github.com/adonm/terrio-crs-blood.git", rev: "b98dd41a703bfcaf146b3d41dccefb4ff4eb1613" }
+            caps: [.Env, .Fs, .Stdio]
+        }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

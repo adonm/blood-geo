@@ -1,0 +1,445 @@
+namespace geo_crs
+
+// ============================================================================
+// CRS Transforms & Catalog Tests (`namespace geo_crs`, backed by `terrio_crs`)
+// ============================================================================
+
+priv fn g_pt_approx_eq(a: geo.Point, b: geo.Point, eps: f64) -> bool {
+    std.f64.abs(a.x - b.x) <= eps && std.f64.abs(a.y - b.y) <= eps
+}
+
+priv fn g_ring_approx_eq(a: [geo.Point], b: [geo.Point], eps: f64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !g_pt_approx_eq(a[i], b[i], eps) { return false }
+    }
+    true
+}
+
+priv fn g_poly_approx_eq(a: geo.PolygonData, b: geo.PolygonData, eps: f64) -> bool {
+    if !g_ring_approx_eq(a.exterior.view_of(), b.exterior.view_of(), eps) { return false }
+    if a.holes.len() != b.holes.len() { return false }
+    for i in 0u64..a.holes.len() {
+        if !g_ring_approx_eq(a.holes[i].view_of(), b.holes[i].view_of(), eps) { return false }
+    }
+    true
+}
+
+priv fn g_geom_approx_eq(a: geo.Geometry, b: geo.Geometry, eps: f64) -> bool {
+    match a {
+        .Point(pa) => if b is .Point(pb) { g_pt_approx_eq(pa, pb, eps) } else { false }
+        .LineString(la) => if b is .LineString(lb) { g_ring_approx_eq(la.view_of(), lb.view_of(), eps) } else { false }
+        .Polygon(pa) => if b is .Polygon(pb) { g_poly_approx_eq(pa, pb, eps) } else { false }
+        .MultiPoint(pa) => if b is .MultiPoint(pb) { g_ring_approx_eq(pa.view_of(), pb.view_of(), eps) } else { false }
+        .MultiLineString(la) => {
+            if b is .MultiLineString(lb) {
+                if la.len() != lb.len() { return false }
+                for i in 0u64..la.len() {
+                    if !g_ring_approx_eq(la[i].view_of(), lb[i].view_of(), eps) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .MultiPolygon(pa) => {
+            if b is .MultiPolygon(pb) {
+                if pa.len() != pb.len() { return false }
+                for i in 0u64..pa.len() {
+                    if !g_poly_approx_eq(pa[i], pb[i], eps) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .GeometryCollection(ga) => {
+            if b is .GeometryCollection(gb) {
+                if ga.len() != gb.len() { return false }
+                for i in 0u64..ga.len() {
+                    if !g_geom_approx_eq(ga[i], gb[i], eps) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+test "crs roundtrip transforms wgs84 webmercator utm conus albers and laea" {
+    // CRS roundtrip tests: WGS84 <-> WebMercator / UTM 10N / UTM 56S / Conus Albers / LAEA Europe
+    let sf = geo.Geometry.Point(geo.Point { x: -122.4194, y: 37.7749 })
+    let sf_3857 = st_transform(sf, "EPSG:4326", "EPSG:3857")?
+    if sf_3857 is .Point(p) {
+        assert std.f64.abs(p.x - (-13627665.27)) < 1.0
+        assert std.f64.abs(p.y - 4547675.35) < 1.0
+    } else {
+        assert false
+    }
+    let sf_back = st_transform(sf_3857, "EPSG:3857", "EPSG:4326")?
+    if sf_back is .Point(p) {
+        assert std.f64.abs(p.x - (-122.4194)) < 1e-6
+        assert std.f64.abs(p.y - 37.7749) < 1e-6
+    }
+
+    let sf_utm = st_transform(sf, "EPSG:4326", "EPSG:32610")?
+    let sf_utm_back = st_transform(sf_utm, "EPSG:32610", "EPSG:4326")?
+    if sf_utm_back is .Point(p) {
+        assert std.f64.abs(p.x - (-122.4194)) < 1e-5
+        assert std.f64.abs(p.y - 37.7749) < 1e-5
+    }
+
+    let syd = geo.Geometry.Point(geo.Point { x: 151.2093, y: -33.8688 })
+    let syd_utm = st_transform(syd, "EPSG:4326", "EPSG:32756")?
+    let syd_back = st_transform(syd_utm, "EPSG:32756", "EPSG:4326")?
+    if syd_back is .Point(p) {
+        assert std.f64.abs(p.x - 151.2093) < 1e-5
+        assert std.f64.abs(p.y - (-33.8688)) < 1e-5
+    }
+
+    let conus = st_transform(sf, "EPSG:4326", "EPSG:5070")?
+    let conus_back = st_transform(conus, "EPSG:5070", "EPSG:4326")?
+    if conus_back is .Point(p) {
+        assert std.f64.abs(p.x - (-122.4194)) < 1e-5
+        assert std.f64.abs(p.y - 37.7749) < 1e-5
+    }
+
+    let berlin = geo.Geometry.Point(geo.Point { x: 13.4050, y: 52.5200 })
+    let eur = st_transform(berlin, "EPSG:4326", "EPSG:3035")?
+    let eur_back = st_transform(eur, "EPSG:3035", "EPSG:4326")?
+    if eur_back is .Point(p) {
+        assert std.f64.abs(p.x - 13.4050) < 1e-5
+        assert std.f64.abs(p.y - 52.5200) < 1e-5
+    }
+}
+
+test "crs transform preserves z and m dimensions" {
+    let pzm = geo.parse_wkt("POINT ZM (1 2 3 4)")?
+    let tr = st_transform(pzm, "EPSG:4326", "EPSG:3857")?
+    assert geo.st_z(tr) == .Some(3.0) && geo.st_m(tr) == .Some(4.0)
+    let tr_back = st_transform(tr, "EPSG:3857", "EPSG:4326")?
+    assert geo.st_z(tr_back) == .Some(3.0) && geo.st_m(tr_back) == .Some(4.0)
+}
+
+test "expanded crs lcc tm polar eqc cea helmert proj and wkt2" {
+    // 1. France Lambert-93 (EPSG:2154): Paris Notre-Dame
+    let paris = geo.Geometry.Point(geo.Point { x: 2.349902, y: 48.852968 })
+    let p_2154 = st_transform(paris, "EPSG:4326", "EPSG:2154")?
+    if p_2154 is .Point(p) {
+        assert std.f64.abs(p.x - 652_300.0) < 500.0
+        assert std.f64.abs(p.y - 6_861_600.0) < 500.0
+    } else { assert false }
+    let p_2154_back = st_transform(p_2154, "EPSG:2154", "EPSG:4326")?
+    if p_2154_back is .Point(p) {
+        assert std.f64.abs(p.x - 2.349902) < 1e-6 && std.f64.abs(p.y - 48.852968) < 1e-6
+    } else { assert false }
+
+    // 2. Canada Atlas Lambert (EPSG:3978), WA North (EPSG:32148), NY Long Island ftUS (EPSG:2263)
+    let ottawa = geo.Geometry.Point(geo.Point { x: -75.6972, y: 45.4215 })
+    let ott_3978 = st_transform(ottawa, "EPSG:4326", "EPSG:3978")?
+    let ott_back = st_transform(ott_3978, "EPSG:3978", "EPSG:4326")?
+    if ott_back is .Point(p) {
+        assert std.f64.abs(p.x - (-75.6972)) < 1e-6 && std.f64.abs(p.y - 45.4215) < 1e-6
+    } else { assert false }
+
+    let sea = geo.Geometry.Point(geo.Point { x: -122.3321, y: 47.6062 })
+    let sea_32148 = st_transform(sea, "EPSG:4326", "EPSG:32148")?
+    let sea_back = st_transform(sea_32148, "EPSG:32148", "EPSG:4326")?
+    if sea_back is .Point(p) {
+        assert std.f64.abs(p.x - (-122.3321)) < 1e-6 && std.f64.abs(p.y - 47.6062) < 1e-6
+    } else { assert false }
+
+    let nyc = geo.Geometry.Point(geo.Point { x: -74.0060, y: 40.7128 })
+    let nyc_2263 = st_transform(nyc, "EPSG:4326", "EPSG:2263")?
+    if nyc_2263 is .Point(p) {
+        // Manhattan in NY State Plane Long Island US Survey Feet: E ~ 982,585 ft, N ~ 199,000 ft
+        assert std.f64.abs(p.x - 982_585.0) < 500.0
+        assert std.f64.abs(p.y - 199_000.0) < 500.0
+    } else { assert false }
+    let nyc_back = st_transform(nyc_2263, "EPSG:2263", "EPSG:4326")?
+    if nyc_back is .Point(p) {
+        assert std.f64.abs(p.x - (-74.0060)) < 1e-6 && std.f64.abs(p.y - 40.7128) < 1e-6
+    } else { assert false }
+
+    // 3. UK British National Grid (EPSG:27700, Airy 1830 + 7-param Helmert) & Ireland ITM (EPSG:2157)
+    let london = geo.Geometry.Point(geo.Point { x: -0.1246, y: 51.5007 })
+    let lon_bng = st_transform(london, "EPSG:4326", "EPSG:27700")?
+    if lon_bng is .Point(p) {
+        assert std.f64.abs(p.x - 530_270.0) < 100.0
+        assert std.f64.abs(p.y - 179_670.0) < 100.0
+    } else { assert false }
+    let lon_back = st_transform(lon_bng, "EPSG:27700", "EPSG:4326")?
+    if lon_back is .Point(p) {
+        assert std.f64.abs(p.x - (-0.1246)) < 1e-5 && std.f64.abs(p.y - 51.5007) < 1e-5
+    } else { assert false }
+
+    let dublin = geo.Geometry.Point(geo.Point { x: -6.2603, y: 53.3498 })
+    let dub_itm = st_transform(dublin, "EPSG:4326", "EPSG:2157")?
+    if dub_itm is .Point(p) {
+        assert std.f64.abs(p.x - 715_830.0) < 200.0
+        assert std.f64.abs(p.y - 734_697.0) < 200.0
+    } else { assert false }
+    let dub_back = st_transform(dub_itm, "EPSG:2157", "EPSG:4326")?
+    if dub_back is .Point(p) {
+        assert std.f64.abs(p.x - (-6.2603)) < 1e-6 && std.f64.abs(p.y - 53.3498) < 1e-6
+    } else { assert false }
+
+    // 4. Polar Stereographic North (EPSG:3413) & South (EPSG:3031)
+    let arctic = geo.Geometry.Point(geo.Point { x: -30.0, y: 78.5 })
+    let a_3413 = st_transform(arctic, "EPSG:4326", "EPSG:3413")?
+    let a_back = st_transform(a_3413, "EPSG:3413", "EPSG:4326")?
+    if a_back is .Point(p) {
+        assert std.f64.abs(p.x - (-30.0)) < 1e-6 && std.f64.abs(p.y - 78.5) < 1e-6
+    } else { assert false }
+
+    let mcmurdo = geo.Geometry.Point(geo.Point { x: 166.6667, y: -77.8419 })
+    let m_3031 = st_transform(mcmurdo, "EPSG:4326", "EPSG:3031")?
+    let m_back = st_transform(m_3031, "EPSG:3031", "EPSG:4326")?
+    if m_back is .Point(p) {
+        assert std.f64.abs(p.x - 166.6667) < 1e-6 && std.f64.abs(p.y - (-77.8419)) < 1e-6
+    } else { assert false }
+
+    // 5. Equidistant Cylindrical (EPSG:4087) & NSIDC EASE-Grid 2.0 Global CEA (EPSG:6933)
+    let eqc_p = st_transform(sea, "EPSG:4326", "EPSG:4087")?
+    let eqc_back = st_transform(eqc_p, "EPSG:4087", "EPSG:4326")?
+    if eqc_back is .Point(p) {
+        assert std.f64.abs(p.x - (-122.3321)) < 1e-8 && std.f64.abs(p.y - 47.6062) < 1e-8
+    } else { assert false }
+
+    let eq_edge = st_transform(.Point(geo.Point { x: 180.0, y: 0.0 }), "EPSG:4326", "EPSG:6933")?
+    if eq_edge is .Point(p) {
+        assert std.f64.abs(p.x - 17_367_530.45) < 1.0 && std.f64.abs(p.y) < 1e-6
+    } else { assert false }
+    let sea_6933 = st_transform(sea, "EPSG:4326", "EPSG:6933")?
+    let sea_6933_back = st_transform(sea_6933, "EPSG:6933", "EPSG:4326")?
+    if sea_6933_back is .Point(p) {
+        assert std.f64.abs(p.x - (-122.3321)) < 1e-6 && std.f64.abs(p.y - 47.6062) < 1e-6
+    } else { assert false }
+
+    // 6. Direct 7-parameter Helmert ECEF exact roundtrip (OSGB36 & NAD27)
+    let (ex, ey, ez) = geodetic_to_ecef(0.0, 51.4778, 50.0, 6_377_563.396, 299.3249646)
+    let (wx, wy, wz) = helmert_7param(ex, ey, ez, DatumShift.osgb36(), false)
+    let (rx, ry, rz) = helmert_7param(wx, wy, wz, DatumShift.osgb36(), true)
+    let (rlon, rlat, rh) = ecef_to_geodetic(rx, ry, rz, 6_377_563.396, 299.3249646)
+    assert std.f64.abs(rlon) < 1e-9 && std.f64.abs(rlat - 51.4778) < 1e-9 && std.f64.abs(rh - 50.0) < 1e-6
+
+    let (nx, ny, nz) = geodetic_to_ecef(-100.0, 40.0, 100.0, 6_378_206.4, 294.9786982138982)
+    let (nwx, nwy, nwz) = helmert_7param(nx, ny, nz, DatumShift.nad27(), false)
+    let (nrx, nry, nrz) = helmert_7param(nwx, nwy, nwz, DatumShift.nad27(), true)
+    let (nlon, nlat, nh) = ecef_to_geodetic(nrx, nry, nrz, 6_378_206.4, 294.9786982138982)
+    assert std.f64.abs(nlon - (-100.0)) < 1e-9 && std.f64.abs(nlat - 40.0) < 1e-9 && std.f64.abs(nh - 100.0) < 1e-6
+
+    // 7. PROJ strings & WKT1/WKT2 outermost EPSG extraction
+    let proj_2154 = "+proj=lcc +lat_1=49 +lat_2=44 +lat_0=46.5 +lon_0=3 +x_0=700000 +y_0=6600000 +ellps=GRS80"
+    let p_proj = st_transform(paris, "+proj=longlat", proj_2154)?
+    if p_proj is .Point(pa) && p_2154 is .Point(pb) {
+        assert std.f64.abs(pa.x - pb.x) < 1e-4 && std.f64.abs(pa.y - pb.y) < 1e-4
+    } else { assert false }
+
+    assert CrsKind.equivalent(CrsKind.parse("+proj=utm +zone=10")?, CrsKind.parse("EPSG:32610")?)
+    assert CrsKind.equivalent(CrsKind.parse("+proj=utm +zone=56 +south")?, CrsKind.parse("EPSG:32756")?)
+    assert (try CrsKind.parse("+proj=merc")).is_ok()
+    assert (try CrsKind.parse("+proj=aea +lat_1=29.5 +lat_2=45.5 +lat_0=23 +lon_0=-96")).is_ok()
+    assert (try CrsKind.parse("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000")).is_ok()
+    assert (try CrsKind.parse("+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45")).is_ok()
+    assert (try CrsKind.parse("+proj=eqc +lat_ts=0 +lon_0=0")).is_ok()
+    assert (try CrsKind.parse("+proj=cea +lat_ts=30 +lon_0=0")).is_ok()
+
+    let wkt2_2154 = r#"PROJCRS["RGF93 / Lambert-93",BASEGEOGCRS["RGF93",DATUM["RGF93",ELLIPSOID["GRS 1980",6378137,298.257222101]],ID["EPSG",4171]],CONVERSION["Lambert-93",METHOD["LCC",ID["EPSG",9802]]],CS[Cartesian,2],LENGTHUNIT["metre",1,ID["EPSG",9001]],ID["EPSG",2154]]"#
+    assert CrsKind.parse(wkt2_2154)?.epsg_code() == 2154u32
+
+    let wkt1_27700 = r#"PROJCS["OSGB 1936 / British National Grid",GEOGCS["OSGB 1936",DATUM["OSGB_1936",SPHEROID["Airy 1830",6377563.396,299.3249646]],AUTHORITY["EPSG","4277"]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",49],PARAMETER["central_meridian",-2],PARAMETER["scale_factor",0.9996012717],PARAMETER["false_easting",400000],PARAMETER["false_northing",-100000],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","27700"]]"#
+    assert CrsKind.parse(wkt1_27700)?.epsg_code() == 27700u32
+
+    // 8. always_xy = false flips EPSG:4326 lat/lon input
+    let latlon_sea = geo.Geometry.Point(geo.Point { x: 47.6062, y: -122.3321 })
+    let xy_out = st_transform_xy(latlon_sea, "EPSG:4326", "EPSG:3857", false)?
+    let std_out = st_transform(sea, "EPSG:4326", "EPSG:3857")?
+    if xy_out is .Point(a) && std_out is .Point(b) {
+        assert std.f64.abs(a.x - b.x) < 1e-6 && std.f64.abs(a.y - b.y) < 1e-6
+    } else { assert false }
+}
+
+
+test "extended national EPSG crs codes transform accuracy and roundtrips" {
+    // Geographic ETRS89 (GRS80, degree units) is WGS84-compatible within <1 m.
+    assert CrsKind.parse("EPSG:4258")?.is_geographic()
+    assert CrsKind.parse("4258")?.epsg_code() == 4258u32
+    assert CrsKind.parse("EPSG:4258")?.epsg_code() == 4258u32
+    assert crs_to_projjson("EPSG:4258") is .Some(pj4258) && pj4258.contains("4258") && pj4258.contains("ETRS89")
+    let etrs = st_transform(.Point(geo.Point { x: 10.0, y: 52.0 }), "EPSG:4326", "EPSG:4258")?
+    if etrs is .Point(p) {
+        assert std.f64.abs(p.x - 10.0) < 1e-12 && std.f64.abs(p.y - 52.0) < 1e-12
+    } else { assert false }
+
+    // PROJ/GRS80 reference coordinates and tight roundtrips for national CRS codes.
+    let refs: [(str, f64, f64, f64, f64); 6] = [
+        ("EPSG:26910", -122.3321, 47.6062, 550_200.213, 5_272_748.592),
+        ("EPSG:25832", 13.405, 52.52, 798_812.803, 5_827_999.900),
+        ("EPSG:7856", 151.2093, -33.8688, 334_368.634, 6_250_948.345),
+        ("EPSG:2193", 174.7762, -41.2865, 1_748_735.553, 5_427_916.479),
+        // EPSG:26711 uses Western CONUS datum op (dx=-8, dy=159, dz=175; 7m accuracy vs 10m CONUS mean)
+        ("EPSG:26711", -118.2437, 34.0522, 385_293.578, 3_768_445.057),
+        ("EPSG:3978", -75.6972, 45.4215, 1_510_614.978, -169_810.950),
+    ]
+    for r in refs {
+        let code = r.0.clone()
+        let src = st_transform(.Point(geo.Point { x: r.1, y: r.2 }), "EPSG:4326", code)?
+        if src is .Point(p) {
+            assert std.f64.abs(p.x - r.3) < 0.1 && std.f64.abs(p.y - r.4) < 0.1
+        } else { assert false }
+        let back = st_transform(src, code, "EPSG:4326")?
+        if back is .Point(p) {
+            assert std.f64.abs(p.x - r.1) < 1e-5 && std.f64.abs(p.y - r.2) < 1e-5
+        } else { assert false }
+    }
+
+    // Same-ellipsoid GRS80/WGS84 UTM aliases agree to sub-millimetre precision.
+    let seattle = geo.Geometry.Point(geo.Point { x: -122.3321, y: 47.6062 })
+    let utm10_wgs = st_transform(seattle, "EPSG:4326", "EPSG:32610")?
+    let utm10_nad = st_transform(seattle, "EPSG:4326", "EPSG:26910")?
+    if utm10_wgs is .Point(a) && utm10_nad is .Point(b) {
+        assert std.f64.abs(a.x - b.x) < 1e-3 && std.f64.abs(a.y - b.y) < 1e-3
+    } else { assert false }
+    let syd = geo.Geometry.Point(geo.Point { x: 151.2093, y: -33.8688 })
+    let utm56s_wgs = st_transform(syd, "EPSG:4326", "EPSG:32756")?
+    let mga56 = st_transform(syd, "EPSG:4326", "EPSG:7856")?
+    if utm56s_wgs is .Point(a) && mga56 is .Point(b) {
+        assert std.f64.abs(a.x - b.x) < 1e-3 && std.f64.abs(a.y - b.y) < 1e-3
+    } else { assert false }
+
+    // NAD27 / UTM 11N uses Clarke 1866 + the CONUS -8/160/176 m Helmert shift.
+    assert CrsKind.parse("EPSG:26711")?.epsg_code() == 26711u32
+    let nat_utm = st_transform(seattle, "EPSG:4326", "EPSG:26711")?
+    if utm10_nad is .Point(a) && nat_utm is .Point(b) {
+        // Datum shift plus zone/ellipsoid difference produces a clearly distinct coordinate.
+        assert std.f64.abs(a.x - b.x) > 0.0
+    } else { assert false }
+    assert crs_to_projjson("EPSG:3978") is .Some(pj3978) && pj3978.contains("3978") && pj3978.contains("Canada Atlas Lambert")
+    assert crs_to_projjson("EPSG:2193") is .Some(pj2193) && pj2193.contains("2193")
+    assert CrsKind.parse("EPSG:2193")?.epsg_code() == 2193u32
+    assert CrsKind.parse("EPSG:25832")?.epsg_code() == 25832u32
+    assert CrsKind.parse("EPSG:7856")?.epsg_code() == 7856u32
+    assert CrsKind.parse("EPSG:26910")?.epsg_code() == 26910u32
+}
+
+test "terrio_crs superset: global EPSG/ESRI/IAU catalog, WKT/PROJJSON export, and CrsTransform" {
+    // Sweden SWEREF99 TM (EPSG:3006), Japan JGD2011 CS IX (EPSG:6677), Australia GDA94 Lambert (EPSG:3112)
+    let sthlm = geo.Geometry.Point(geo.Point { x: 18.0686, y: 59.3293, z: 28.0, has_z: true })
+    let sthlm_3006 = st_transform(sthlm, "EPSG:4326", "EPSG:3006")?
+    if sthlm_3006 is .Point(p) {
+        assert std.f64.abs(p.x - 674571.87) < 1.0 && std.f64.abs(p.y - 6580743.01) < 1.0
+        assert p.has_z && p.z == 28.0
+    } else { assert false }
+    let sthlm_back = st_transform(sthlm_3006, "EPSG:3006", "EPSG:4326")?
+    if sthlm_back is .Point(p) {
+        assert std.f64.abs(p.x - 18.0686) < 1e-6 && std.f64.abs(p.y - 59.3293) < 1e-6
+    } else { assert false }
+
+    let tokyo = geo.Geometry.Point(geo.Point { x: 139.6917, y: 35.6895 })
+    let tokyo_6677 = st_transform(tokyo, "EPSG:4326", "EPSG:6677")?
+    let tokyo_back = st_transform(tokyo_6677, "EPSG:6677", "EPSG:4326")?
+    if tokyo_back is .Point(p) {
+        assert std.f64.abs(p.x - 139.6917) < 1e-6 && std.f64.abs(p.y - 35.6895) < 1e-6
+    } else { assert false }
+
+    // ESRI & IAU catalogs via CrsKind
+    let esri = CrsKind.from_esri(102003)?
+    assert esri.name().len() > 0 && !esri.is_geographic()
+    let iau_mars = CrsKind.from_iau(49900)?
+    assert iau_mars.is_geographic()
+
+    // WKT1 / WKT2 / PROJ4 / PROJJSON round-trip export
+    let c3006 = CrsKind.from_epsg(3006u32)?
+    assert c3006.to_wkt1().contains("PROJCS")
+    assert c3006.to_wkt2().contains("PROJCRS")
+    assert c3006.to_proj4().contains("+proj=")
+    let pj = c3006.to_projjson()
+    assert pj.contains("3006")
+    let parsed_pj = CrsKind.parse(pj)?
+    assert CrsKind.equivalent(c3006, parsed_pj)
+
+    // Reusable CrsTransform + 3D point + densified transform_bbox + axis order + transform_point
+    let c4326 = CrsKind.from_epsg(4326u32)?
+    let c3857 = CrsKind.from_epsg(3857u32)?
+    assert c4326.has_north_east_axis_order() && !c3857.has_north_east_axis_order()
+    let tp = transform_point(geo.Point { x: -122.33, y: 47.61 }, c4326, c3857)
+    assert tp.x < -13_600_000.0 && tp.y > 6_000_000.0
+    let tf = CrsTransform.from_specs("EPSG:4326", "EPSG:3857")?
+    let tp3 = tf.transform_point_3d(geo.Point { x: -122.33, y: 47.61, z: 42.5, has_z: true })
+    assert tp3.has_z && std.f64.abs(tp3.z - 42.5) < 1e-6
+    let bb = tf.transform_bbox(geo.BBox.new(-123.0, 47.0, -122.0, 48.0))?
+    assert bb.min_x < -13_600_000.0 && bb.max_x > -13_650_000.0
+    assert bb.min_y > 5_900_000.0 && bb.max_y > 6_050_000.0
+}
+test "pbt crs st_transform invertibility epsg 3857 and epsg 6933" {
+    verify.property(name: "geo_crs_invertibility", seed: 0x4745_4F02u64, trials: 200u64) { mut t =>
+        // Valid lon in [-180, 180], lat in [-85, 85] (inside Web Mercator & EASE-Grid 2.0 domain)
+        let lon = match t.pick(8u64) {
+            0u64 => 0.0
+            1u64 => -180.0
+            2u64 => 180.0
+            _ => t.int_span(-180_000_000i64, 180_000_000i64).to_f64() / 1_000_000.0
+        }
+        let lat = match t.pick(8u64) {
+            0u64 => 0.0
+            1u64 => -85.0
+            2u64 => 85.0
+            _ => t.int_span(-85_000_000i64, 85_000_000i64).to_f64() / 1_000_000.0
+        }
+        t.show("lon", lon)
+        t.show("lat", lat)
+
+        let orig = geo.Geometry.Point(geo.Point { x: lon, y: lat })
+        // Sub-millimeter degree tolerance: 5e-9 deg ~ 0.56 mm at equator
+        let deg_tol = 5e-9
+
+        // 1. EPSG:4326 -> EPSG:3857 -> EPSG:4326 (Point + LineString)
+        let r3857_fwd = try st_transform(orig, "EPSG:4326", "EPSG:3857")
+        let .Ok(p3857) = move r3857_fwd else { return false }
+        let r3857_inv = try st_transform(p3857, "EPSG:3857", "EPSG:4326")
+        let .Ok(.Point(back3857)) = move r3857_inv else { return false }
+        if !std.f64.is_finite(back3857.x) || !std.f64.is_finite(back3857.y) { return false }
+        if std.f64.abs(back3857.x - lon) > deg_tol || std.f64.abs(back3857.y - lat) > deg_tol {
+            return false
+        }
+        if geo.st_distance_sphere(lon, lat, back3857.x, back3857.y) > 0.001 { return false }
+
+        // 2. EPSG:4326 -> EPSG:6933 -> EPSG:4326 (Point + LineString)
+        let r6933_fwd = try st_transform(orig, "EPSG:4326", "EPSG:6933")
+        let .Ok(p6933) = move r6933_fwd else { return false }
+        let r6933_inv = try st_transform(p6933, "EPSG:6933", "EPSG:4326")
+        let .Ok(.Point(back6933)) = move r6933_inv else { return false }
+        if !std.f64.is_finite(back6933.x) || !std.f64.is_finite(back6933.y) { return false }
+        if std.f64.abs(back6933.x - lon) > deg_tol || std.f64.abs(back6933.y - lat) > deg_tol {
+            return false
+        }
+        if geo.st_distance_sphere(lon, lat, back6933.x, back6933.y) > 0.001 { return false }
+
+        // 3. Multi-vertex LineString invertibility across both projections
+        let lon2 = std.f64.clamp(lon * 0.5, -180.0, 180.0)
+        let lat2 = std.f64.clamp(lat * 0.5, -85.0, 85.0)
+        let line = geo.Geometry.LineString([geo.Point { x: lon, y: lat }, geo.Point { x: lon2, y: lat2 }])
+        let l3857 = try st_transform(line, "EPSG:4326", "EPSG:3857")
+        let .Ok(l3857_ok) = move l3857 else { return false }
+        let l3857_back = try st_transform(l3857_ok, "EPSG:3857", "EPSG:4326")
+        let .Ok(l3857_b) = move l3857_back else { return false }
+        if !g_geom_approx_eq(line, l3857_b, deg_tol) { return false }
+
+        let l6933 = try st_transform(line, "EPSG:4326", "EPSG:6933")
+        let .Ok(l6933_ok) = move l6933 else { return false }
+        let l6933_back = try st_transform(l6933_ok, "EPSG:6933", "EPSG:4326")
+        let .Ok(l6933_b) = move l6933_back else { return false }
+        g_geom_approx_eq(line, l6933_b, deg_tol)
+    }
+}
+
+test "crs transform geometrycollection bbox roundtrip" {
+    let gc_wgs = geo.parse_wkt("GEOMETRYCOLLECTION (POINT (-122.4194 37.7749), LINESTRING (-122.4 37.7, -122.3 37.8))")?
+    let gc_3857 = st_transform(gc_wgs, "EPSG:4326", "EPSG:3857")?
+    let gc_back = st_transform(gc_3857, "EPSG:3857", "EPSG:4326")?
+    let .Some(b_orig) = gc_wgs.bbox() else { assert false; return }
+    let .Some(b_back) = gc_back.bbox() else { assert false; return }
+    assert std.f64.abs(b_orig.min_x - b_back.min_x) < 1e-5 && std.f64.abs(b_orig.max_y - b_back.max_y) < 1e-5
+}

@@ -1,4 +1,4 @@
-namespace geo
+namespace geo_crs
 
 // ============================================================================
 // Pure-Blood Geodetic & Projected CRS Transforms (`ST_Transform`)
@@ -114,7 +114,7 @@ pub struct CrsTransform {
     pub inner: terrio_crs.Transform
 }
 
-priv fn map_crs_err(e: terrio_crs.proj.CrsError) -> Error {
+priv fn map_crs_err(e: terrio_crs.proj.CrsError) -> geo.Error {
     .Unsupported { message: e.message.clone() }
 }
 
@@ -138,7 +138,7 @@ priv fn normalize_crs_spec(raw: str) -> str {
 
 /// Parse any CRS specification (`EPSG:<code>`, bare `<code>`, `ESRI:<code>`, `IAU:<code>`,
 /// `OGC:CRS84`, `CRS:84`, `WGS84`, `+proj=...`, WKT1, WKT2:2019, or PROJJSON).
-pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
+pub fn CrsKind.parse(raw: str) -> CrsKind fails { geo.Error } {
     let norm = normalize_crs_spec(raw)
     if norm.is_empty() {
         fail .Unsupported { message: "empty CRS specification" }
@@ -150,7 +150,7 @@ pub fn CrsKind.parse(raw: str) -> CrsKind fails { Error } {
 }
 
 /// Construct a CRS directly from an EPSG code (8,545+ embedded CRSs + 585 compounds).
-pub fn CrsKind.from_epsg(code: u32) -> CrsKind fails { Error } {
+pub fn CrsKind.from_epsg(code: u32) -> CrsKind fails { geo.Error } {
     let c = terrio_crs.Crs.from_epsg(code) catch {
         e => fail map_crs_err(e)
     }
@@ -158,7 +158,7 @@ pub fn CrsKind.from_epsg(code: u32) -> CrsKind fails { Error } {
 }
 
 /// Construct a CRS from an ESRI authority code (`ESRI:<code>`).
-pub fn CrsKind.from_esri(code: u32) -> CrsKind fails { Error } {
+pub fn CrsKind.from_esri(code: u32) -> CrsKind fails { geo.Error } {
     let c = terrio_crs.Crs.from_esri(code) catch {
         e => fail map_crs_err(e)
     }
@@ -166,7 +166,7 @@ pub fn CrsKind.from_esri(code: u32) -> CrsKind fails { Error } {
 }
 
 /// Construct a CRS from an IAU 2015 planetary code (`IAU:<code>`).
-pub fn CrsKind.from_iau(code: u32) -> CrsKind fails { Error } {
+pub fn CrsKind.from_iau(code: u32) -> CrsKind fails { geo.Error } {
     let c = terrio_crs.Crs.from_iau(code) catch {
         e => fail map_crs_err(e)
     }
@@ -239,12 +239,12 @@ pub fn CrsTransform.with_always_xy(src: CrsKind, dst: CrsKind, always_xy: bool) 
 }
 
 /// Build a reusable CRS transform directly from two CRS specification strings (`always_xy = true`).
-pub fn CrsTransform.from_specs(src_crs: str, dst_crs: str) -> CrsTransform fails { Error } {
+pub fn CrsTransform.from_specs(src_crs: str, dst_crs: str) -> CrsTransform fails { geo.Error } {
     CrsTransform.from_specs_xy(src_crs, dst_crs, true)?
 }
 
 /// Build a reusable CRS transform directly from two CRS specification strings with explicit `always_xy`.
-pub fn CrsTransform.from_specs_xy(src_crs: str, dst_crs: str, always_xy: bool) -> CrsTransform fails { Error } {
+pub fn CrsTransform.from_specs_xy(src_crs: str, dst_crs: str, always_xy: bool) -> CrsTransform fails { geo.Error } {
     let sn = normalize_crs_spec(src_crs)
     let dn = normalize_crs_spec(dst_crs)
     if sn.is_empty() || dn.is_empty() {
@@ -258,18 +258,18 @@ pub fn CrsTransform.from_specs_xy(src_crs: str, dst_crs: str, always_xy: bool) -
 }
 
 /// Transform a single `Point` using a prepared `CrsTransform`, preserving `z`, `has_z`, `m`, and `has_m`.
-pub fn CrsTransform.transform_point(tf: CrsTransform, p: Point) -> Point {
+pub fn CrsTransform.transform_point(tf: CrsTransform, p: geo.Point) -> geo.Point {
     match try terrio_crs.Transform.transform_2d(tf.inner, p.x, p.y) {
-        .Ok(out) => Point { x: out.x, y: out.y, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
-        .Err(_) => Point { x: std.f64.NAN, y: std.f64.NAN, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
+        .Ok(out) => geo.Point { x: out.x, y: out.y, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
+        .Err(_) => geo.Point { x: std.f64.NAN, y: std.f64.NAN, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
     }
 }
 
 /// Transform a single 3D `Point` (also transforming `z` for 3D / compound CRSs), preserving `m` and `has_m`.
-pub fn CrsTransform.transform_point_3d(tf: CrsTransform, p: Point) -> Point {
+pub fn CrsTransform.transform_point_3d(tf: CrsTransform, p: geo.Point) -> geo.Point {
     let z_in = if p.has_z { p.z } else { 0.0 }
     match try terrio_crs.Transform.transform_3d(tf.inner, p.x, p.y, z_in) {
-        .Ok(out) => Point {
+        .Ok(out) => geo.Point {
             x: out.x
             y: out.y
             z: if p.has_z { out.z } else { p.z }
@@ -277,12 +277,12 @@ pub fn CrsTransform.transform_point_3d(tf: CrsTransform, p: Point) -> Point {
             m: p.m
             has_m: p.has_m
         }
-        .Err(_) => Point { x: std.f64.NAN, y: std.f64.NAN, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
+        .Err(_) => geo.Point { x: std.f64.NAN, y: std.f64.NAN, z: p.z, has_z: p.has_z, m: p.m, has_m: p.has_m }
     }
 }
 
 /// Transform a 2D `BBox` using 21 densified interior points per edge (antimeridian and pole safe).
-pub fn CrsTransform.transform_bbox(tf: CrsTransform, b: BBox) -> BBox fails { Error } {
+pub fn CrsTransform.transform_bbox(tf: CrsTransform, b: geo.BBox) -> geo.BBox fails { geo.Error } {
     let tb = terrio_crs.proj.Bounds2 {
         min_x: b.min_x
         min_y: b.min_y
@@ -292,41 +292,41 @@ pub fn CrsTransform.transform_bbox(tf: CrsTransform, b: BBox) -> BBox fails { Er
     let out = terrio_crs.Transform.transform_bounds(tf.inner, tb) catch {
         e => fail map_crs_err(e)
     }
-    BBox { min_x: out.min_x, min_y: out.min_y, max_x: out.max_x, max_y: out.max_y }
+    geo.BBox { min_x: out.min_x, min_y: out.min_y, max_x: out.max_x, max_y: out.max_y }
 }
 
-priv fn transform_pts_tf(pts: [Point], tf: CrsTransform) -> Vec<Point> {
-    let out: Vec<Point> = Vec.with_capacity(pts.len())
+priv fn transform_pts_tf(pts: [geo.Point], tf: CrsTransform) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = Vec.with_capacity(pts.len())
     for p in pts { out.push(tf.transform_point(p)) }
     out
 }
 
-priv fn transform_poly_tf(poly: PolygonData, tf: CrsTransform) -> PolygonData {
+priv fn transform_poly_tf(poly: geo.PolygonData, tf: CrsTransform) -> geo.PolygonData {
     let ext = transform_pts_tf(poly.exterior.view_of(), tf)
-    let holes: Vec<Vec<Point>> = Vec.with_capacity(poly.holes.len())
+    let holes: Vec<Vec<geo.Point>> = Vec.with_capacity(poly.holes.len())
     for h in poly.holes { holes.push(transform_pts_tf(h.view_of(), tf)) }
-    PolygonData { exterior: move ext, holes: move holes }
+    geo.PolygonData { exterior: move ext, holes: move holes }
 }
 
 /// Transform any `Geometry` (including 3D/M coordinates and `GeometryCollection`) using a prepared `CrsTransform`.
-pub fn CrsTransform.transform_geometry(tf: CrsTransform, g: Geometry) -> Geometry {
+pub fn CrsTransform.transform_geometry(tf: CrsTransform, g: geo.Geometry) -> geo.Geometry {
     match g {
         .Point(p) => .Point(tf.transform_point(p))
         .LineString(pts) => .LineString(transform_pts_tf(pts.view_of(), tf))
         .Polygon(poly) => .Polygon(transform_poly_tf(poly, tf))
         .MultiPoint(pts) => .MultiPoint(transform_pts_tf(pts.view_of(), tf))
         .MultiLineString(lines) => {
-            let out: Vec<Vec<Point>> = Vec.with_capacity(lines.len())
+            let out: Vec<Vec<geo.Point>> = Vec.with_capacity(lines.len())
             for l in lines { out.push(transform_pts_tf(l.view_of(), tf)) }
             .MultiLineString(move out)
         }
         .MultiPolygon(polys) => {
-            let out: Vec<PolygonData> = Vec.with_capacity(polys.len())
+            let out: Vec<geo.PolygonData> = Vec.with_capacity(polys.len())
             for p in polys { out.push(transform_poly_tf(p, tf)) }
             .MultiPolygon(move out)
         }
         .GeometryCollection(geoms) => {
-            let out: Vec<Geometry> = Vec.with_capacity(geoms.len())
+            let out: Vec<geo.Geometry> = Vec.with_capacity(geoms.len())
             for child in geoms { out.push(tf.transform_geometry(child)) }
             .GeometryCollection(move out)
         }
@@ -336,7 +336,7 @@ pub fn CrsTransform.transform_geometry(tf: CrsTransform, g: Geometry) -> Geometr
 /// Transform a single `Point` between two parsed CRS definitions (`always_xy = true`),
 /// preserving `z`, `has_z`, `m`, and `has_m`.
 /// For hot loops, prefer constructing `CrsTransform.new(src, dst)` once outside the loop.
-pub fn transform_point(p: Point, src: CrsKind, dst: CrsKind) -> Point {
+pub fn transform_point(p: geo.Point, src: CrsKind, dst: CrsKind) -> geo.Point {
     if CrsKind.equivalent(src, dst) { return p }
     let tf = CrsTransform.new(src, dst)
     tf.transform_point(p)
@@ -344,12 +344,12 @@ pub fn transform_point(p: Point, src: CrsKind, dst: CrsKind) -> Point {
 
 /// Reproject any `Geometry` from `src_crs` to `dst_crs` (`ST_Transform(geom, src, dst)`),
 /// always using GIS lon/lat (X/Y) axis order and preserving Z/M dimensions.
-pub fn st_transform(g: Geometry, src_crs: str, dst_crs: str) -> Geometry fails { Error } {
+pub fn st_transform(g: geo.Geometry, src_crs: str, dst_crs: str) -> geo.Geometry fails { geo.Error } {
     st_transform_xy(g, src_crs, dst_crs, true)?
 }
 
 /// Reproject any `Geometry` with explicit `always_xy` axis-order control (`ST_Transform(geom, src, dst, always_xy)`).
-pub fn st_transform_xy(g: Geometry, src_crs: str, dst_crs: str, always_xy: bool) -> Geometry fails { Error } {
+pub fn st_transform_xy(g: geo.Geometry, src_crs: str, dst_crs: str, always_xy: bool) -> geo.Geometry fails { geo.Error } {
     let tf = CrsTransform.from_specs_xy(src_crs, dst_crs, always_xy)?
     if terrio_crs.Crs.equivalent(tf.inner.src, tf.inner.dst)
         && (always_xy || tf.inner.src.north_east_axes == tf.inner.dst.north_east_axes)

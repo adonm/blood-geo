@@ -193,68 +193,6 @@ test "pbt wkb wkt and geojson roundtrip across geometry types" {
     }
 }
 
-test "pbt crs st_transform invertibility epsg 3857 and epsg 6933" {
-    verify.property(name: "geo_crs_invertibility", seed: 0x4745_4F02u64, trials: 200u64) { mut t =>
-        // Valid lon in [-180, 180], lat in [-85, 85] (inside Web Mercator & EASE-Grid 2.0 domain)
-        let lon = match t.pick(8u64) {
-            0u64 => 0.0
-            1u64 => -180.0
-            2u64 => 180.0
-            _ => t.int_span(-180_000_000i64, 180_000_000i64).to_f64() / 1_000_000.0
-        }
-        let lat = match t.pick(8u64) {
-            0u64 => 0.0
-            1u64 => -85.0
-            2u64 => 85.0
-            _ => t.int_span(-85_000_000i64, 85_000_000i64).to_f64() / 1_000_000.0
-        }
-        t.show("lon", lon)
-        t.show("lat", lat)
-
-        let orig = Geometry.Point(Point { x: lon, y: lat })
-        // Sub-millimeter degree tolerance: 5e-9 deg ~ 0.56 mm at equator
-        let deg_tol = 5e-9
-
-        // 1. EPSG:4326 -> EPSG:3857 -> EPSG:4326 (Point + LineString)
-        let r3857_fwd = try st_transform(orig, "EPSG:4326", "EPSG:3857")
-        let .Ok(p3857) = move r3857_fwd else { return false }
-        let r3857_inv = try st_transform(p3857, "EPSG:3857", "EPSG:4326")
-        let .Ok(.Point(back3857)) = move r3857_inv else { return false }
-        if !std.f64.is_finite(back3857.x) || !std.f64.is_finite(back3857.y) { return false }
-        if std.f64.abs(back3857.x - lon) > deg_tol || std.f64.abs(back3857.y - lat) > deg_tol {
-            return false
-        }
-        if st_distance_sphere(lon, lat, back3857.x, back3857.y) > 0.001 { return false }
-
-        // 2. EPSG:4326 -> EPSG:6933 -> EPSG:4326 (Point + LineString)
-        let r6933_fwd = try st_transform(orig, "EPSG:4326", "EPSG:6933")
-        let .Ok(p6933) = move r6933_fwd else { return false }
-        let r6933_inv = try st_transform(p6933, "EPSG:6933", "EPSG:4326")
-        let .Ok(.Point(back6933)) = move r6933_inv else { return false }
-        if !std.f64.is_finite(back6933.x) || !std.f64.is_finite(back6933.y) { return false }
-        if std.f64.abs(back6933.x - lon) > deg_tol || std.f64.abs(back6933.y - lat) > deg_tol {
-            return false
-        }
-        if st_distance_sphere(lon, lat, back6933.x, back6933.y) > 0.001 { return false }
-
-        // 3. Multi-vertex LineString invertibility across both projections
-        let lon2 = std.f64.clamp(lon * 0.5, -180.0, 180.0)
-        let lat2 = std.f64.clamp(lat * 0.5, -85.0, 85.0)
-        let line = Geometry.LineString([Point { x: lon, y: lat }, Point { x: lon2, y: lat2 }])
-        let l3857 = try st_transform(line, "EPSG:4326", "EPSG:3857")
-        let .Ok(l3857_ok) = move l3857 else { return false }
-        let l3857_back = try st_transform(l3857_ok, "EPSG:3857", "EPSG:4326")
-        let .Ok(l3857_b) = move l3857_back else { return false }
-        if !g_geom_approx_eq(line, l3857_b, deg_tol) { return false }
-
-        let l6933 = try st_transform(line, "EPSG:4326", "EPSG:6933")
-        let .Ok(l6933_ok) = move l6933 else { return false }
-        let l6933_back = try st_transform(l6933_ok, "EPSG:6933", "EPSG:4326")
-        let .Ok(l6933_b) = move l6933_back else { return false }
-        g_geom_approx_eq(line, l6933_b, deg_tol)
-    }
-}
-
 priv fn g_draw_bbox(mut t: std.Tape) -> BBox {
     let x1 = g_draw_small_coord(mut t)
     let y1 = g_draw_small_coord(mut t)

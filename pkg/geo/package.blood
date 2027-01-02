@@ -1,13 +1,7 @@
 Package {
     name: "geo"
     version: "0.1.0"
-    caps: [.Env, .Fs, .Stdio]
-    deps: [
-        Dep {
-            name: "terrio_crs"
-            source: .Git { url: "https://github.com/adonm/terrio-crs-blood.git", rev: "b98dd41a703bfcaf146b3d41dccefb4ff4eb1613" }
-            caps: [.Env, .Fs, .Stdio]
-        }
-    ]
+    caps: []
+    test_caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

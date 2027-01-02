@@ -5,7 +5,7 @@ namespace geoio
 // Supports Classic TIFF (42) + BigTIFF (43), tiled & stripped layouts,
 // None / LZW / Deflate (zlib) / ZSTD compression, horizontal differencing predictor,
 // multi-band typed rasters, automatic 2x COG pyramid overviews, resampling kernels,
-// CRS warping via `geo.st_transform`, and bbox-pruned ranged tile fetching over `s3fifo.ObjectCache`!
+// CRS warping via `geo_crs.st_transform`, and bbox-pruned ranged tile fetching over `s3fifo.ObjectCache`!
 // ============================================================================
 
 @derive(Show)
@@ -1569,14 +1569,14 @@ priv fn transform_pt_checked(
     dst_crs: str,
 ) -> geo.Point fails { Error } {
     let g = try {
-        geo.st_transform(.Point(pt), src_crs, dst_crs)?
+        geo_crs.st_transform(.Point(pt), src_crs, dst_crs)?
     } catch {
         e => fail .Geo(e)
     }
     if g is .Point(p) { p } else { pt }
 }
 
-/// Reproject / warp a GeoTIFF or COG via inverse CRS projection (`geo.st_transform`)
+/// Reproject / warp a GeoTIFF or COG via inverse CRS projection (`geo_crs.st_transform`)
 /// and ranged tile reads over `s3fifo.ObjectCache`, preserving multi-band & native pixel dtype!
 pub fn warp_geotiff_ranged(
     cache: s3fifo.ObjectCache,
@@ -1593,10 +1593,10 @@ pub fn warp_geotiff_ranged(
     }
     let eff_src_crs = if !options.src_crs.is_empty() { options.src_crs.clone() } else { "EPSG:${m.epsg}" }
     let eff_dst_crs = if !options.dst_crs.is_empty() { options.dst_crs.clone() } else { eff_src_crs.clone() }
-    let src_kind = try { geo.CrsKind.parse(eff_src_crs)? } catch { e => fail .Geo(e) }
-    let dst_kind = try { geo.CrsKind.parse(eff_dst_crs)? } catch { e => fail .Geo(e) }
-    let fwd_tf = geo.CrsTransform.new(src_kind, dst_kind)
-    let inv_tf = geo.CrsTransform.new(dst_kind, src_kind)
+    let src_kind = try { geo_crs.CrsKind.parse(eff_src_crs)? } catch { e => fail .Geo(e) }
+    let dst_kind = try { geo_crs.CrsKind.parse(eff_dst_crs)? } catch { e => fail .Geo(e) }
+    let fwd_tf = geo_crs.CrsTransform.new(src_kind, dst_kind)
+    let inv_tf = geo_crs.CrsTransform.new(dst_kind, src_kind)
     let dst_epsg = dst_kind.epsg_code().to_i32()
 
     // 1. Determine destination extent (either explicit `target_extent` or sampled perimeter forward-transform).

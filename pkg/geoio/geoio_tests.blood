@@ -562,8 +562,8 @@ test "warp_geotiff_ranged EPSG:4326 to EPSG:3857 with Bilinear resampling" {
         assert wm.epsg == 3857
         assert wm.width == 40 && wm.height == 40
         assert wm.overview_count >= 1
-        let p_sw = geo.st_transform(.Point(geo.Point { x: -123.0, y: 47.0 }), "EPSG:4326", "EPSG:3857")?
-        let p_ne = geo.st_transform(.Point(geo.Point { x: -121.0, y: 49.0 }), "EPSG:4326", "EPSG:3857")?
+        let p_sw = geo_crs.st_transform(.Point(geo.Point { x: -123.0, y: 47.0 }), "EPSG:4326", "EPSG:3857")?
+        let p_ne = geo_crs.st_transform(.Point(geo.Point { x: -121.0, y: 49.0 }), "EPSG:4326", "EPSG:3857")?
         if p_sw is .Point(sw) && p_ne is .Point(ne) {
             assert std.f64.abs(wm.bbox.min_x - sw.x) < 1.0
             assert std.f64.abs(wm.bbox.min_y - sw.y) < 1.0
@@ -579,7 +579,7 @@ test "warp_geotiff_ranged EPSG:4326 to EPSG:3857 with Bilinear resampling" {
             for tx in 5..35 {
                 let wx = wm.origin_x + (tx.to_f64() + 0.5) * wm.pixel_w
                 let wy = wm.origin_y + (ty.to_f64() + 0.5) * wm.pixel_h
-                let inv = geo.st_transform(.Point(geo.Point { x: wx, y: wy }), "EPSG:3857", "EPSG:4326")?
+                let inv = geo_crs.st_transform(.Point(geo.Point { x: wx, y: wy }), "EPSG:3857", "EPSG:4326")?
                 if inv is .Point(ll) {
                     let expected = (ll.x + 123.0) * 100.0 + (ll.y - 47.0) * 50.0
                     let got = wpix[ty * 40 + tx]

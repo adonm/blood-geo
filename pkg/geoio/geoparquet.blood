@@ -444,7 +444,7 @@ pub fn build_geoparquet_meta(
         name: geom_col_name.clone()
         encoding: "WKB"
         geometry_types: move geom_types
-        crs_json: geo.crs_to_projjson(options.crs)
+        crs_json: geo_crs.crs_to_projjson(options.crs)
         orientation: .None
         edges: if options.is_geography { .Some("spherical") } else { .None }
         bbox: global_bbox
